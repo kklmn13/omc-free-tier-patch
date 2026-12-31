@@ -1,0 +1,670 @@
+name: 构建并发布补丁版 omc-free-tier
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  push:
+    branches:
+      - main
+    paths:
+      - 'patches/**'
+      - 'scripts/**'
+      - '.github/workflows/sync-and-build.yml'
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: '上游 ref（tag/branch/commit；留空使用 leoTang1019/omc-free-tier 最新 Release）'
+        required: false
+        default: ''
+        type: string
+      force_build:
+        description: '同 tag Release 已存在时仍强制重建（不覆盖已有 Release）'
+        required: false
+        default: false
+        type: boolean
+      publish_release:
+        description: '手动触发时，全部通过后是否发布 Release'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: omc-free-tier-patch-release
+  cancel-in-progress: false
+
+env:
+  PLUGIN_ID: omc-free-tier
+
+jobs:
+  resolve-upstream:
+    name: 解析上游与发布标识
+    runs-on: ubuntu-24.04
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      should_publish: ${{ steps.resolve.outputs.should_publish }}
+      upstream_repo: ${{ steps.resolve.outputs.upstream_repo }}
+      upstream_ref: ${{ steps.resolve.outputs.upstream_ref }}
+      upstream_tag: ${{ steps.resolve.outputs.upstream_tag }}
+      upstream_commit: ${{ steps.resolve.outputs.upstream_commit }}
+      upstream_version: ${{ steps.resolve.outputs.upstream_version }}
+      patch_commit: ${{ steps.resolve.outputs.patch_commit }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: 解析上游目标与已有 Release
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_REF: ${{ inputs.upstream_ref }}
+          FORCE_BUILD: ${{ inputs.force_build }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: bash scripts/resolve-upstream.sh
+
+  test:
+    name: 应用补丁并运行离线测试
+    needs: resolve-upstream
+    if: needs.resolve-upstream.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    outputs:
+      aistudio_sm_version: ${{ steps.deps-versions.outputs.aistudio_sm_version }}
+      aistudio_webp_version: ${{ steps.deps-versions.outputs.aistudio_webp_version }}
+    env:
+      VERSION: ${{ needs.resolve-upstream.outputs.upstream_version }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: 拉取上游并应用补丁
+        env:
+          UPSTREAM_REPO: ${{ needs.resolve-upstream.outputs.upstream_repo }}
+          UPSTREAM_COMMIT: ${{ needs.resolve-upstream.outputs.upstream_commit }}
+        run: |
+          set -euo pipefail
+          mkdir -p .runtime
+          rm -rf .runtime/upstream
+          git init -q .runtime/upstream
+          git -C .runtime/upstream remote add origin "https://github.com/${UPSTREAM_REPO}.git"
+          git -C .runtime/upstream fetch --depth 1 origin "${UPSTREAM_COMMIT}"
+          git -C .runtime/upstream checkout -q --detach FETCH_HEAD
+          test "$(git -C .runtime/upstream rev-parse HEAD)" = "${UPSTREAM_COMMIT}"
+          bash scripts/apply-patches.sh .runtime/upstream
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: .runtime/upstream/go/go.mod
+          cache-dependency-path: .runtime/upstream/go/go.sum
+      - name: 校验 Release 身份与上游版本
+        working-directory: .runtime/upstream
+        env:
+          UPSTREAM_COMMIT: ${{ needs.resolve-upstream.outputs.upstream_commit }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${UPSTREAM_COMMIT}"
+          test "$(python3 .github/scripts/release_metadata.py --version "${VERSION}")" = "${VERSION}"
+      - name: 从上游 Makefile 解析 AI Studio 静态依赖版本
+        id: deps-versions
+        working-directory: .runtime/upstream
+        run: |
+          set -euo pipefail
+          sm="$(sed -n 's/^AISTUDIO_SM_VERSION[[:space:]]*?=[[:space:]]*//p' Makefile)"
+          webp="$(sed -n 's/^AISTUDIO_WEBP_VERSION[[:space:]]*?=[[:space:]]*//p' Makefile)"
+          if [[ ! "${sm}" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "错误：无法从 Makefile 解析 AISTUDIO_SM_VERSION：${sm}" >&2
+            exit 1
+          fi
+          if [[ ! "${webp}" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "错误：无法从 Makefile 解析 AISTUDIO_WEBP_VERSION：${webp}" >&2
+            exit 1
+          fi
+          echo "aistudio_sm_version=${sm}" >> "${GITHUB_OUTPUT}"
+          echo "aistudio_webp_version=${webp}" >> "${GITHUB_OUTPUT}"
+          echo "AISTUDIO_SM_VERSION=${sm}" >> "${GITHUB_ENV}"
+          echo "AISTUDIO_WEBP_VERSION=${webp}" >> "${GITHUB_ENV}"
+          echo "AISTUDIO_SM_VERSION=${sm}，AISTUDIO_WEBP_VERSION=${webp}"
+      - name: 安装 Zig 工具链
+        working-directory: .runtime/upstream
+        run: |
+          bash .github/scripts/install-zig.sh "${RUNNER_TEMP}/zig"
+          echo "${RUNNER_TEMP}/zig" >> "${GITHUB_PATH}"
+      - name: 下载 AI Studio 静态依赖
+        working-directory: .runtime/upstream
+        run: |
+          set -euo pipefail
+          deps="${PWD}/build/aistudio-deps/linux-amd64-glibc228"
+          mkdir -p "${deps}/spidermonkey" "${deps}/libwebp"
+          base="https://github.com/jianli9158/cpa-plugin-aistudio2api/releases/download/deps-v1"
+          curl -fsSL "${base}/spidermonkey-${AISTUDIO_SM_VERSION}-linux-amd64-glibc228.tar.gz" | tar -xz -C "${deps}/spidermonkey"
+          curl -fsSL "${base}/libwebp-${AISTUDIO_WEBP_VERSION}-linux-amd64-glibc228.tar.gz" | tar -xz -C "${deps}/libwebp"
+          echo "CGO_CPPFLAGS=-I${deps}/spidermonkey/include -I${deps}/libwebp/include" >> "${GITHUB_ENV}"
+          echo "CGO_LDFLAGS=-L${deps}/spidermonkey/lib -L${deps}/libwebp/lib" >> "${GITHUB_ENV}"
+      - name: 配置 Zig C/C++ 编译器
+        run: |
+          set -euo pipefail
+          bin="${RUNNER_TEMP}/zigcc"
+          mkdir -p "${bin}"
+          cat > "${bin}/cc" <<'EOF'
+          #!/bin/sh
+          exec zig cc -target x86_64-linux-gnu.2.28 "$@"
+          EOF
+          cat > "${bin}/cxx" <<'EOF'
+          #!/bin/sh
+          exec zig c++ -target x86_64-linux-gnu.2.28 "$@"
+          EOF
+          chmod +x "${bin}/cc" "${bin}/cxx"
+          echo "CC=${bin}/cc" >> "${GITHUB_ENV}"
+          echo "CXX=${bin}/cxx" >> "${GITHUB_ENV}"
+      - name: 下载 Go 模块
+        working-directory: .runtime/upstream/go
+        run: go mod download
+      - name: 离线 release 工具测试
+        working-directory: .runtime/upstream
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+      - name: 离线 Go 测试
+        working-directory: .runtime/upstream/go
+        run: GOPROXY=off GOSUMDB=off go test ./...
+      - name: 离线 release 链接测试
+        working-directory: .runtime/upstream/go
+        run: GOPROXY=off GOSUMDB=off go test -ldflags "-X main.pluginVersion=${VERSION}" ./...
+      - name: 离线 go vet
+        working-directory: .runtime/upstream/go
+        run: GOPROXY=off GOSUMDB=off go vet ./...
+      - name: 默认构建与链接器漂移回归
+        working-directory: .runtime/upstream
+        run: GOPROXY=off GOSUMDB=off bash .github/scripts/test-default-build.sh
+
+  build:
+    name: 构建 ${{ matrix.goos }}/${{ matrix.goarch }}
+    needs: [resolve-upstream, test]
+    if: needs.resolve-upstream.outputs.should_build == 'true'
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.resolve-upstream.outputs.upstream_version }}
+      AISTUDIO_SM_VERSION: ${{ needs.test.outputs.aistudio_sm_version }}
+      AISTUDIO_WEBP_VERSION: ${{ needs.test.outputs.aistudio_webp_version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            runner: ubuntu-24.04
+            ext: so
+            zig_target: x86_64-linux-gnu.2.28
+            sm_platform: linux-amd64-glibc228
+          - goos: linux
+            goarch: arm64
+            runner: ubuntu-24.04-arm
+            ext: so
+            zig_target: aarch64-linux-gnu.2.28
+            sm_platform: linux-arm64-glibc228
+          - goos: darwin
+            goarch: amd64
+            runner: ubuntu-24.04
+            ext: dylib
+            zig_target: x86_64-macos.13.0
+            sm_platform: darwin-amd64
+          - goos: darwin
+            goarch: arm64
+            runner: ubuntu-24.04
+            ext: dylib
+            zig_target: aarch64-macos.13.0
+            sm_platform: darwin-arm64
+          - goos: windows
+            goarch: amd64
+            runner: ubuntu-24.04
+            ext: dll
+            sm_platform: windows-amd64
+          - goos: windows
+            goarch: arm64
+            runner: ubuntu-24.04
+            ext: dll
+            sm_platform: windows-arm64
+    steps:
+      - uses: actions/checkout@v5
+      - name: 拉取上游并应用补丁
+        env:
+          UPSTREAM_REPO: ${{ needs.resolve-upstream.outputs.upstream_repo }}
+          UPSTREAM_COMMIT: ${{ needs.resolve-upstream.outputs.upstream_commit }}
+        run: |
+          set -euo pipefail
+          mkdir -p .runtime
+          rm -rf .runtime/upstream
+          git init -q .runtime/upstream
+          git -C .runtime/upstream remote add origin "https://github.com/${UPSTREAM_REPO}.git"
+          git -C .runtime/upstream fetch --depth 1 origin "${UPSTREAM_COMMIT}"
+          git -C .runtime/upstream checkout -q --detach FETCH_HEAD
+          test "$(git -C .runtime/upstream rev-parse HEAD)" = "${UPSTREAM_COMMIT}"
+          bash scripts/apply-patches.sh .runtime/upstream
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: .runtime/upstream/go/go.mod
+          cache-dependency-path: .runtime/upstream/go/go.sum
+      - name: 解析 Release 元数据
+        working-directory: .runtime/upstream
+        env:
+          UPSTREAM_COMMIT: ${{ needs.resolve-upstream.outputs.upstream_commit }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${UPSTREAM_COMMIT}"
+          python3 .github/scripts/release_metadata.py --version "${VERSION}"
+          echo "ARCHIVE_NAME=${PLUGIN_ID}_${VERSION}_${{ matrix.goos }}_${{ matrix.goarch }}.zip" >> "${GITHUB_ENV}"
+      - name: 安装 Zig 工具链
+        if: matrix.goos != 'windows'
+        working-directory: .runtime/upstream
+        run: |
+          bash .github/scripts/install-zig.sh "${RUNNER_TEMP}/zig"
+          echo "${RUNNER_TEMP}/zig" >> "${GITHUB_PATH}"
+      - name: 下载 AI Studio 静态依赖
+        working-directory: .runtime/upstream
+        run: |
+          set -euo pipefail
+          deps="${PWD}/build/aistudio-deps/${{ matrix.sm_platform }}"
+          mkdir -p "${deps}/spidermonkey" "${deps}/libwebp"
+          case "${{ matrix.sm_platform }}" in
+            linux-amd64-glibc228|linux-arm64-glibc228|windows-arm64)
+              sm_base="https://github.com/jianli9158/cpa-plugin-aistudio2api/releases/download/deps-v1"
+              webp_base="${sm_base}"
+              ;;
+            *)
+              sm_base="https://github.com/Mag1cFall/firefox/releases/download/${AISTUDIO_SM_VERSION}"
+              webp_base="https://github.com/Mag1cFall/libwebp/releases/download/${AISTUDIO_WEBP_VERSION}"
+              ;;
+          esac
+          curl -fsSL "${sm_base}/spidermonkey-${AISTUDIO_SM_VERSION}-${{ matrix.sm_platform }}.tar.gz" | tar -xz -C "${deps}/spidermonkey"
+          curl -fsSL "${webp_base}/libwebp-${AISTUDIO_WEBP_VERSION}-${{ matrix.sm_platform }}.tar.gz" | tar -xz -C "${deps}/libwebp"
+          echo "CGO_CPPFLAGS=-I${deps}/spidermonkey/include -I${deps}/libwebp/include" >> "${GITHUB_ENV}"
+          echo "CGO_LDFLAGS=-L${deps}/spidermonkey/lib -L${deps}/libwebp/lib" >> "${GITHUB_ENV}"
+      - name: 配置 Windows LLVM-MinGW
+        if: matrix.goos == 'windows'
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/mstorsjo/llvm-mingw/releases/download/20261020/llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64.tar.xz | tar -xJ -C "${RUNNER_TEMP}"
+          echo "${RUNNER_TEMP}/llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64/bin" >> "${GITHUB_PATH}"
+          if [ "${{ matrix.goarch }}" = "arm64" ]; then
+            echo "CC=aarch64-w64-mingw32-clang" >> "${GITHUB_ENV}"
+            echo "CXX=aarch64-w64-mingw32-clang++" >> "${GITHUB_ENV}"
+          else
+            echo "CC=x86_64-w64-mingw32-clang" >> "${GITHUB_ENV}"
+            echo "CXX=x86_64-w64-mingw32-clang++" >> "${GITHUB_ENV}"
+          fi
+      - name: 配置 Linux C/C++ 编译器
+        if: matrix.goos == 'linux'
+        run: |
+          set -euo pipefail
+          bin="${RUNNER_TEMP}/zigcc"
+          mkdir -p "${bin}"
+          cat > "${bin}/cc" <<EOF
+          #!/bin/sh
+          exec zig cc -target ${{ matrix.zig_target }} "\$@"
+          EOF
+          cat > "${bin}/cxx" <<EOF
+          #!/bin/sh
+          exec zig c++ -target ${{ matrix.zig_target }} "\$@"
+          EOF
+          chmod +x "${bin}/cc" "${bin}/cxx"
+          echo "CC=${bin}/cc" >> "${GITHUB_ENV}"
+          echo "CXX=${bin}/cxx" >> "${GITHUB_ENV}"
+      - name: 配置 macOS C 编译器与 TBD 桩
+        if: matrix.goos == 'darwin'
+        run: |
+          set -euo pipefail
+          stubs="${RUNNER_TEMP}/darwin-stubs"
+          mkdir -p "${stubs}/usr/lib" \
+            "${stubs}/System/Library/Frameworks/CoreFoundation.framework/Headers" \
+            "${stubs}/System/Library/Frameworks/Security.framework"
+          cat > "${stubs}/usr/lib/libresolv.tbd" <<'EOF'
+          --- !tapi-tbd
+          tbd-version:     4
+          targets:         [ x86_64-macos, arm64-macos, arm64e-macos ]
+          install-name:    '/usr/lib/libresolv.9.dylib'
+          exports:
+            - targets:         [ x86_64-macos, arm64-macos, arm64e-macos ]
+              symbols:         [ _res_9_nclose, _res_9_ninit, _res_9_nsearch ]
+          ...
+          EOF
+          cat > "${stubs}/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation.tbd" <<'EOF'
+          --- !tapi-tbd
+          tbd-version:     4
+          targets:         [ x86_64-macos, arm64-macos, arm64e-macos ]
+          install-name:    '/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation'
+          exports:
+            - targets:         [ x86_64-macos, arm64-macos, arm64e-macos ]
+              symbols:         [ _CFArrayAppendValue, _CFArrayCreateMutable, _CFArrayGetCount,
+                                 _CFArrayGetValueAtIndex, _CFDataCreate, _CFDataGetBytePtr,
+                                 _CFDataGetLength, _CFDateCreate, _CFDictionaryGetValueIfPresent,
+                                 _CFEqual, _CFErrorCopyDescription, _CFErrorGetCode,
+                                 _CFLocaleCopyPreferredLanguages, _CFNumberGetValue, _CFRelease,
+                                 _CFStringCreateExternalRepresentation, _CFStringCreateWithBytes,
+                                 _CFStringGetCString ]
+          ...
+          EOF
+          cat > "${stubs}/System/Library/Frameworks/CoreFoundation.framework/Headers/CoreFoundation.h" <<'EOF'
+          #ifndef OMC_COREFOUNDATION_STUB_H
+          #define OMC_COREFOUNDATION_STUB_H
+          #include <stdbool.h>
+          #include <stddef.h>
+          typedef const void *CFTypeRef;
+          typedef const struct __CFArray *CFArrayRef;
+          typedef const struct __CFString *CFStringRef;
+          typedef unsigned int CFStringEncoding;
+          enum { kCFStringEncodingUTF8 = 0x08000100U };
+          CFArrayRef CFLocaleCopyPreferredLanguages(void);
+          long CFArrayGetCount(CFArrayRef theArray);
+          const void *CFArrayGetValueAtIndex(CFArrayRef theArray, long idx);
+          bool CFStringGetCString(CFStringRef theString, char *buffer, long bufferSize, CFStringEncoding encoding);
+          void CFRelease(CFTypeRef cf);
+          #endif
+          EOF
+          cat > "${stubs}/System/Library/Frameworks/Security.framework/Security.tbd" <<'EOF'
+          --- !tapi-tbd
+          tbd-version:     4
+          targets:         [ x86_64-macos, arm64-macos, arm64e-macos ]
+          install-name:    '/System/Library/Frameworks/Security.framework/Versions/A/Security'
+          exports:
+            - targets:         [ x86_64-macos, arm64-macos, arm64e-macos ]
+              symbols:         [ _SecCertificateCopyData, _SecCertificateCreateWithData,
+                                 _SecPolicyCreateSSL, _SecTrustCopyCertificateChain,
+                                 _SecTrustCreateWithCertificates, _SecTrustEvaluate,
+                                 _SecTrustEvaluateWithError, _SecTrustSetVerifyDate ]
+          ...
+          EOF
+          wrapper="${RUNNER_TEMP}/zigcc/${{ matrix.goarch }}-apple-darwin-cc"
+          mkdir -p "$(dirname "${wrapper}")"
+          cat > "${wrapper}" <<EOF
+          #!/bin/sh
+          exec zig cc -target ${{ matrix.zig_target }} -L"${stubs}/usr/lib" -F"${stubs}/System/Library/Frameworks" -Wl,-headerpad_max_install_names "\$@"
+          EOF
+          wrapperxx="${RUNNER_TEMP}/zigcc/${{ matrix.goarch }}-apple-darwin-cxx"
+          cat > "${wrapperxx}" <<EOF
+          #!/bin/sh
+          exec zig c++ -target ${{ matrix.zig_target }} -L"${stubs}/usr/lib" -F"${stubs}/System/Library/Frameworks" -Wl,-headerpad_max_install_names "\$@"
+          EOF
+          chmod +x "${wrapper}" "${wrapperxx}"
+          echo "CC=${wrapper}" >> "${GITHUB_ENV}"
+          echo "CXX=${wrapperxx}" >> "${GITHUB_ENV}"
+      - name: 下载 Go 模块
+        working-directory: .runtime/upstream/go
+        run: go mod download
+      - name: 构建共享库
+        working-directory: .runtime/upstream/go
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          python3 ../.github/scripts/release_metadata.py --version "${VERSION}" --ldflags "-s -w -X main.pluginVersion=${VERSION}"
+          mkdir -p ../dist
+          CGO_ENABLED=1 GOPROXY=off GOSUMDB=off go build -trimpath -buildmode=c-shared \
+            -ldflags "-s -w -X main.pluginVersion=${VERSION}" \
+            -o "../dist/${PLUGIN_ID}.${{ matrix.ext }}" .
+          rm -f "../dist/${PLUGIN_ID}.h"
+      - name: 校验 Linux 原生 ABI 与资源
+        if: matrix.goos == 'linux'
+        working-directory: .runtime/upstream
+        run: python3 .github/scripts/smoke-native.py --library "dist/${PLUGIN_ID}.${{ matrix.ext }}" --version "${VERSION}"
+      - name: 校验 Mach-O ABI 与代码签名
+        if: matrix.goos == 'darwin'
+        working-directory: .runtime/upstream
+        env:
+          TARGET_ARCH: ${{ matrix.goarch }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, struct
+          from pathlib import Path
+
+          plugin_id = os.environ["PLUGIN_ID"]
+          arch = os.environ["TARGET_ARCH"]
+          lib = Path(f"dist/{plugin_id}.dylib")
+          data = lib.read_bytes()
+
+          magic, cputype, _, filetype, ncmds, sizeofcmds, _, _ = struct.unpack_from("<IIIIIIII", data, 0)
+          assert magic == 0xFEEDFACF, f"not 64-bit Mach-O: {hex(magic)}"
+          assert filetype == 0x6, f"not MH_DYLIB: {hex(filetype)}"
+          want_cpu = {"amd64": 0x1000007, "arm64": 0x100000C}[arch]
+          assert cputype == want_cpu, f"cputype {hex(cputype)} != {hex(want_cpu)}"
+
+          allowed_dylibs = {
+              "/usr/lib/libSystem.B.dylib",
+              "/usr/lib/libresolv.9.dylib",
+              "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+              "/System/Library/Frameworks/Security.framework/Versions/A/Security",
+          }
+          off = 32
+          symoff = nsyms = stroff = 0
+          id_dylib = None
+          dylibs = []
+          segs = []
+          first_sect_off = None
+          codesig = None
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack_from("<II", data, off)
+              if cmd == 0x19:
+                  segname, vmaddr, vmsize, fileoff, filesize, _, _, nsects, _ = struct.unpack_from("<16sQQQQIIII", data, off + 8)
+                  sname = segname.split(b"\x00", 1)[0].decode()
+                  segs.append((sname, vmaddr, vmsize, fileoff, filesize))
+                  if sname == "__TEXT":
+                      for s in range(nsects):
+                          _, _, _, _, sect_off = struct.unpack_from("<16s16sQQI", data, off + 72 + s * 80)
+                          if sect_off > 0 and (first_sect_off is None or sect_off < first_sect_off):
+                              first_sect_off = sect_off
+              elif cmd == 0x2:
+                  symoff, nsyms, stroff, _ = struct.unpack_from("<IIII", data, off + 8)
+              elif cmd == 0xD:
+                  so = struct.unpack_from("<I", data, off + 8)[0]
+                  id_dylib = data[off + so : off + cmdsize].split(b"\x00", 1)[0].decode()
+              elif cmd == 0xC:
+                  so = struct.unpack_from("<I", data, off + 8)[0]
+                  dylibs.append(data[off + so : off + cmdsize].split(b"\x00", 1)[0].decode())
+              elif cmd == 0x1D:
+                  codesig = struct.unpack_from("<II", data, off + 8)
+              off += cmdsize
+
+          assert id_dylib == f"{plugin_id}.dylib", f"unexpected LC_ID_DYLIB: {id_dylib!r}"
+          assert "/usr/lib/libSystem.B.dylib" in dylibs, f"missing libSystem in {dylibs}"
+          assert set(dylibs).issubset(allowed_dylibs), f"unexpected LC_LOAD_DYLIB: {dylibs}"
+          assert first_sect_off is not None and first_sect_off - (32 + sizeofcmds) >= 4096, "insufficient Mach-O headerpad"
+
+          for i in range(len(segs) - 1):
+              sname, _, _, fo, fs = segs[i]
+              next_fo = segs[i + 1][3]
+              assert all(b == 0 for b in data[fo + fs : next_fo]), f"non-zero gap after {sname}"
+
+          exports = set()
+          for i in range(nsyms):
+              n_strx, n_type, _, _, _ = struct.unpack_from("<IBBHQ", data, symoff + i * 16)
+              if (n_type & 0x0E) == 0x0E and (n_type & 0x01):
+                  end = data.find(b"\x00", stroff + n_strx)
+                  exports.add(data[stroff + n_strx : end].decode("utf-8", "replace"))
+          assert "_cliproxy_plugin_init" in exports, "missing exported _cliproxy_plugin_init"
+
+          if arch == "arm64":
+              assert codesig is not None, "darwin/arm64 dylib missing LC_CODE_SIGNATURE"
+              cs_off, cs_size = codesig
+              assert cs_off % 16 == 0 and cs_off + cs_size <= len(data)
+              smagic, _, count = struct.unpack_from(">III", data, cs_off)
+              assert smagic == 0xFADE0CC0, f"bad SuperBlob magic: {hex(smagic)}"
+              cd_verified = False
+              for i in range(count):
+                  btype, boff = struct.unpack_from(">II", data, cs_off + 12 + i * 8)
+                  if btype == 0:
+                      cd = cs_off + boff
+                      (cd_magic, _, _, cflags, hash_off, _, _, n_code, code_limit,
+                       hash_size, hash_type, _, page_shift, _) = struct.unpack_from(">IIIIIIIIIBBBBI", data, cd)
+                      assert cd_magic == 0xFADE0C02, f"bad CodeDirectory magic: {hex(cd_magic)}"
+                      assert (cflags & 0x2) != 0, f"missing CS_ADHOC flag: {hex(cflags)}"
+                      assert hash_type == 2 and hash_size == 32, f"unexpected hash type/size: {hash_type}/{hash_size}"
+                      assert code_limit == cs_off, f"code_limit {code_limit} != cs_off {cs_off}"
+                      page_size = 1 << page_shift
+                      for p in range(n_code):
+                          start = p * page_size
+                          end = min(start + page_size, code_limit)
+                          want = data[cd + hash_off + p * hash_size : cd + hash_off + (p + 1) * hash_size]
+                          got = hashlib.sha256(data[start:end]).digest()
+                          assert got == want, f"CodeDirectory page {p} hash mismatch"
+                      cd_verified = True
+              assert cd_verified, "LC_CODE_SIGNATURE missing CodeDirectory slot"
+          print(f"Mach-O verified: {lib.name} ({arch}), headerpad={first_sect_off - (32 + sizeofcmds)}B, dylibs={len(dylibs)}, codesig={'verified' if arch == 'arm64' else 'n/a'}")
+          PY
+      - name: 校验 Windows PE ABI
+        if: matrix.goos == 'windows'
+        working-directory: .runtime/upstream
+        env:
+          TARGET_ARCH: ${{ matrix.goarch }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import struct
+          from pathlib import Path
+
+          plugin_id = os.environ["PLUGIN_ID"]
+          arch = os.environ["TARGET_ARCH"]
+          lib = Path(f"dist/{plugin_id}.dll")
+          data = lib.read_bytes()
+          assert data[:2] == b"MZ", "not a PE image"
+          pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+          assert data[pe_off : pe_off + 4] == b"PE\0\0", "missing PE signature"
+          machine = struct.unpack_from("<H", data, pe_off + 4)[0]
+          want_machine = {"amd64": 0x8664, "arm64": 0xAA64}[arch]
+          assert machine == want_machine, f"machine {hex(machine)} != {hex(want_machine)}"
+          characteristics = struct.unpack_from("<H", data, pe_off + 22)[0]
+          assert characteristics & 0x2000, "not a DLL image"
+          optional_magic = struct.unpack_from("<H", data, pe_off + 24)[0]
+          assert optional_magic == 0x20B, f"not PE32+: {hex(optional_magic)}"
+          print(f"PE verified: {lib.name} ({arch}), machine={hex(machine)}")
+          PY
+      - name: 打包插件
+        working-directory: .runtime/upstream
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/package-release.py \
+            --library "dist/${PLUGIN_ID}.${{ matrix.ext }}" \
+            --archive "${ARCHIVE_NAME}" \
+            --checksum "${ARCHIVE_NAME}.sha256" \
+            --descriptor "${PLUGIN_ID}.omc.json" \
+            --version "${VERSION}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARCHIVE_NAME }}
+          path: |
+            .runtime/upstream/${{ env.ARCHIVE_NAME }}
+            .runtime/upstream/${{ env.ARCHIVE_NAME }}.sha256
+          if-no-files-found: error
+      - name: 上传公共插件声明
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-declaration
+          path: |
+            .runtime/upstream/${{ env.PLUGIN_ID }}.omc.json
+            .runtime/upstream/${{ env.PLUGIN_ID }}.omc.json.sha256
+          if-no-files-found: error
+
+  release:
+    name: 校验并发布 Release
+    needs: [resolve-upstream, test, build]
+    if: >-
+      needs.resolve-upstream.outputs.should_build == 'true' &&
+      needs.resolve-upstream.outputs.should_publish == 'true' &&
+      (github.event_name == 'schedule' ||
+       (github.event_name == 'workflow_dispatch' && inputs.publish_release == true))
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: omc-free-tier-patch-release-publish
+      cancel-in-progress: false
+    env:
+      VERSION: ${{ needs.resolve-upstream.outputs.upstream_version }}
+      RELEASE_TAG: ${{ needs.resolve-upstream.outputs.release_tag }}
+      UPSTREAM_REPO: ${{ needs.resolve-upstream.outputs.upstream_repo }}
+      UPSTREAM_REF: ${{ needs.resolve-upstream.outputs.upstream_ref }}
+      UPSTREAM_TAG: ${{ needs.resolve-upstream.outputs.upstream_tag }}
+      UPSTREAM_COMMIT: ${{ needs.resolve-upstream.outputs.upstream_commit }}
+      PATCH_COMMIT: ${{ needs.resolve-upstream.outputs.patch_commit }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: 拉取上游并应用补丁（用于校验产物元数据）
+        run: |
+          set -euo pipefail
+          mkdir -p .runtime
+          rm -rf .runtime/upstream
+          git init -q .runtime/upstream
+          git -C .runtime/upstream remote add origin "https://github.com/${UPSTREAM_REPO}.git"
+          git -C .runtime/upstream fetch --depth 1 origin "${UPSTREAM_COMMIT}"
+          git -C .runtime/upstream checkout -q --detach FETCH_HEAD
+          test "$(git -C .runtime/upstream rev-parse HEAD)" = "${UPSTREAM_COMMIT}"
+          bash scripts/apply-patches.sh .runtime/upstream
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: .runtime/upstream/go/go.mod
+          cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: 校验 Release 产物完整性
+        working-directory: .runtime/upstream
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/release_metadata.py --version "${VERSION}" --distribution "${GITHUB_WORKSPACE}/dist"
+      - name: 校验产物文件集合并生成 checksums.txt
+        run: bash scripts/verify-release-assets.sh dist "${VERSION}" --write-checksums
+      - name: 生成 Release 说明
+        run: |
+          set -euo pipefail
+          mkdir -p .runtime
+          cat > .runtime/release-notes.md <<EOF
+          ## omc-free-tier ${VERSION}（补丁构建）
+
+          - 上游仓库：${UPSTREAM_REPO}
+          - 上游 tag：${UPSTREAM_TAG}
+          - 上游 ref：${UPSTREAM_REF}
+          - 上游 commit：\`${UPSTREAM_COMMIT}\`
+          - 补丁仓库提交：\`${PATCH_COMMIT}\`
+          - 发布 tag：\`${RELEASE_TAG}\`
+
+          产物由上游构建脚本在应用 \`patches/\` 后生成：六个平台（linux/darwin/windows × amd64/arm64）的 zip 与 .sha256、\`${PLUGIN_ID}.omc.json\` 与 .sha256，以及汇总 \`checksums.txt\`。
+
+          归档格式说明：上游 v0.19.0 的 \`package-release.py\` 仅支持生成 zip，\`release_metadata.py\` 也按 zip 名称与 .sha256 sidecar 校验，因此本发布提供六平台 zip，不额外生成 Linux/Darwin tar.gz。
+          EOF
+      - name: 发布 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          err_file="$(mktemp)"
+          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" >/dev/null 2>"${err_file}"; then
+            rm -f "${err_file}"
+            echo "错误：Release ${RELEASE_TAG} 已存在，拒绝覆盖" >&2
+            exit 1
+          fi
+          if ! grep -q '(HTTP 404)' "${err_file}"; then
+            cat "${err_file}" >&2
+            rm -f "${err_file}"
+            echo "错误：查询 Release 失败，拒绝推断不存在" >&2
+            exit 1
+          fi
+          rm -f "${err_file}"
+          gh release create "${RELEASE_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${PATCH_COMMIT}" \
+            --title "omc-free-tier ${VERSION}（上游 ${UPSTREAM_TAG}，补丁 ${PATCH_COMMIT:0:12}）" \
+            --notes-file .runtime/release-notes.md \
+            dist/*
+      - name: 校验已发布 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          assets_json="$(gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json isDraft,assets,url)"
+          ASSETS_JSON="${assets_json}" python3 - <<'PY'
+          import json
+          import os
+
+          data = json.loads(os.environ["ASSETS_JSON"])
+          assert data["isDraft"] is False, "release is still draft"
+          assets = data["assets"]
+          assert len(assets) == 15, f"unexpected asset count: {len(assets)}"
+          print(f"已发布并校验：{data['url']}（{len(assets)} 个资产）")
+          PY

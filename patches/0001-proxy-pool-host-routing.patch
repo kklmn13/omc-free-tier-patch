@@ -1,0 +1,4745 @@
+diff --git a/go/auth.go b/go/auth.go
+index 1c86d0b..c07975a 100644
+--- a/go/auth.go
++++ b/go/auth.go
+@@ -495,6 +495,10 @@ func refreshCredential(req pluginapi.AuthRefreshRequest, sender httpSender) (plu
+ 	}
+ 	route, routeErr := resolveProxyRoute(req.StorageJSON, req.Metadata)
+ 	if routeErr != nil {
++		var detail *pluginabi.Error
++		if errors.As(routeErr, &detail) && detail != nil {
++			return out, detail
++		}
+ 		return out, pluginabi.NewError(pluginabi.ErrorCodeRequestScoped,
+ 			"WorkBuddy proxy_url is invalid or uses an unsupported scheme (supported: http, https, socks5, socks5h, direct)", http.StatusBadRequest)
+ 	}
+diff --git a/go/automation/types.go b/go/automation/types.go
+index 9e5f57e..b435fbc 100644
+--- a/go/automation/types.go
++++ b/go/automation/types.go
+@@ -22,16 +22,29 @@ const (
+ 	StatusFailed  = "failed"
+ )
+ 
++// CredentialOrigin records how the automation engine obtained a credential.
++// Only host-verified credentials may carry host HTTP selectors; unknown
++// origins fail closed instead of falling back to a direct connection.
++type CredentialOrigin string
++
++const (
++	CredentialOriginUnknown CredentialOrigin = ""
++	CredentialOriginHost    CredentialOrigin = "host"
++	CredentialOriginDisk    CredentialOrigin = "disk"
++	CredentialOriginTest    CredentialOrigin = "test"
++)
++
+ // Credential is one account credential discovered from the host.
+ type Credential struct {
+-	Provider  string `json:"provider,omitempty"`
+-	AuthID    string `json:"auth_id,omitempty"`
+-	AuthIndex string `json:"auth_index,omitempty"`
+-	Name      string `json:"name,omitempty"`
+-	Label     string `json:"label,omitempty"`
+-	Type      string `json:"type,omitempty"`
+-	Disabled  bool   `json:"disabled,omitempty"`
+-	Raw       []byte `json:"-"`
++	Provider  string           `json:"provider,omitempty"`
++	AuthID    string           `json:"auth_id,omitempty"`
++	AuthIndex string           `json:"auth_index,omitempty"`
++	Name      string           `json:"name,omitempty"`
++	Label     string           `json:"label,omitempty"`
++	Type      string           `json:"type,omitempty"`
++	Disabled  bool             `json:"disabled,omitempty"`
++	Origin    CredentialOrigin `json:"-"`
++	Raw       []byte           `json:"-"`
+ }
+ 
+ // Key returns the stable identity used by the persistent run store.
+diff --git a/go/automation_bridge.go b/go/automation_bridge.go
+index 036082d..4b4f65f 100644
+--- a/go/automation_bridge.go
++++ b/go/automation_bridge.go
+@@ -5,6 +5,7 @@ import (
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"net/http"
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
+@@ -12,6 +13,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/leoTang1019/omc-free-tier/automation"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+ 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+ )
+ 
+@@ -20,11 +22,30 @@ var (
+ 	automationEngine           *automation.Engine
+ 	automationCredentialSource automation.CredentialSource = hostCredentialSource{}
+ 	automationEngineOptions    automation.Options
++	// automationHostRPC is the bridge seam for background auth callbacks;
++	// production keeps hostRPC unchanged.
++	automationHostRPC = hostRPC
+ )
+ 
+ func hostAutomationLog(level, format string, args ...any) {
+ 	message := fmt.Sprintf(format, args...)
+-	_ = hostRPC("host.log", map[string]any{"level": level, "message": message}, nil)
++	_ = automationHostRPC("host.log", map[string]any{"level": level, "message": message}, nil)
++}
++
++// hostAuthPolicyDenial reports an explicit typed host policy refusal so List
++// and Save never silently fall back to local disk state. Plain RPC transport
++// failures (for example an unavailable callback) keep the offline disk path.
++func hostAuthPolicyDenial(err error) (*pluginabi.Error, bool) {
++	var detail *pluginabi.Error
++	if !errors.As(err, &detail) || detail == nil {
++		return nil, false
++	}
++	switch detail.HTTPStatus {
++	case http.StatusBadRequest, http.StatusForbidden, http.StatusServiceUnavailable:
++		return detail, true
++	default:
++		return nil, false
++	}
+ }
+ 
+ func automationStateDirForAuthDir(authDir string) string {
+@@ -139,7 +160,7 @@ func (hostCredentialSource) List(ctx context.Context) ([]automation.Credential,
+ 	var resp struct {
+ 		Files []pluginapi.HostAuthFileEntry `json:"files"`
+ 	}
+-	hostErr := hostRPC("host.auth.list", map[string]any{}, &resp)
++	hostErr := automationHostRPC("host.auth.list", map[string]any{}, &resp)
+ 	if hostErr == nil {
+ 		out := make([]automation.Credential, 0, len(resp.Files))
+ 		for _, entry := range resp.Files {
+@@ -162,13 +183,18 @@ func (hostCredentialSource) List(ctx context.Context) ([]automation.Credential,
+ 				Label:     entry.Label,
+ 				Type:      typ,
+ 				Disabled:  entry.Disabled || strings.EqualFold(strings.TrimSpace(entry.Status), "disabled"),
++				Origin:    automation.CredentialOriginHost,
+ 			})
+ 		}
+ 		return out, nil
+ 	}
+ 	// The host may not have finished initializing its auth manager yet (or a
+ 	// test harness may have no C host). Fall back to the auth directory when
+-	// CPA has already told us where it is.
++	// CPA has already told us where it is, unless the host explicitly denied
++	// the request.
++	if detail, denied := hostAuthPolicyDenial(hostErr); denied {
++		return nil, detail
++	}
+ 	if dir := knownAuthDir(); dir != "" {
+ 		return listAuthCredentialsFromDisk(dir)
+ 	}
+@@ -204,6 +230,7 @@ func listAuthCredentialsFromDisk(dir string) ([]automation.Credential, error) {
+ 			AuthID:   entry.Name(),
+ 			Name:     entry.Name(),
+ 			Label:    label,
++			Origin:   automation.CredentialOriginDisk,
+ 			Raw:      raw,
+ 		})
+ 	}
+@@ -214,45 +241,72 @@ func (hostCredentialSource) Load(ctx context.Context, cred automation.Credential
+ 	if err := ctx.Err(); err != nil {
+ 		return cred, err
+ 	}
+-	if len(cred.Raw) > 0 {
+-		return cred, nil
+-	}
+-	var loadErr error
+-	if strings.TrimSpace(cred.AuthIndex) != "" {
++	switch cred.Origin {
++	case automation.CredentialOriginTest:
++		// Explicit test stubs keep their supplied payload.
++		if len(cred.Raw) > 0 {
++			return cred, nil
++		}
++		return cred, errors.New("test credential is unavailable")
++	case automation.CredentialOriginHost:
++		// Production host credentials must always re-read the host snapshot so
++		// a stale raw payload can never bypass a changed or revoked route.
++		authIndex := strings.TrimSpace(cred.AuthIndex)
++		if authIndex == "" {
++			return cred, errors.New("host credential is missing an auth index")
++		}
+ 		var resp struct {
+ 			AuthIndex string          `json:"auth_index"`
+ 			Name      string          `json:"name"`
+ 			Path      string          `json:"path"`
+ 			JSON      json.RawMessage `json:"json"`
+ 		}
+-		loadErr = hostRPC("host.auth.get", map[string]any{"auth_index": cred.AuthIndex}, &resp)
+-		if loadErr == nil && len(resp.JSON) > 0 && string(resp.JSON) != "null" {
+-			cred.Raw = append([]byte(nil), resp.JSON...)
+-			if cred.Name == "" {
+-				cred.Name = resp.Name
+-			}
+-			return cred, nil
++		loadErr := automationHostRPC("host.auth.get", map[string]any{"auth_index": authIndex}, &resp)
++		if loadErr != nil {
++			return cred, loadErr
+ 		}
+-		if loadErr == nil {
+-			loadErr = errors.New("host returned an empty credential")
++		if len(resp.JSON) == 0 || string(resp.JSON) == "null" {
++			return cred, errors.New("host returned an empty credential")
+ 		}
+-	}
+-	for _, name := range []string{cred.Name, cred.AuthID} {
+-		name = strings.TrimSpace(name)
+-		if name == "" || filepath.Base(name) != name {
+-			continue
++		cred.Raw = append([]byte(nil), resp.JSON...)
++		if cred.Name == "" {
++			cred.Name = resp.Name
++		}
++		if cred.AuthIndex == "" {
++			cred.AuthIndex = resp.AuthIndex
++		}
++		cred.Origin = automation.CredentialOriginHost
++		return cred, nil
++	case automation.CredentialOriginDisk:
++		// Disk fallbacks must re-read the real auth file instead of trusting
++		// an earlier raw copy or pretending to be a host credential.
++		dir := knownAuthDir()
++		if dir == "" {
++			return cred, errors.New("credential is unavailable")
+ 		}
+-		if dir := knownAuthDir(); dir != "" {
+-			if raw, err := os.ReadFile(filepath.Join(dir, name)); err == nil {
+-				cred.Raw = raw
+-				return cred, nil
++		for _, name := range []string{cred.Name, cred.AuthID} {
++			name = strings.TrimSpace(name)
++			if name == "" || filepath.Base(name) != name {
++				continue
++			}
++			raw, errRead := os.ReadFile(filepath.Join(dir, name))
++			if errRead != nil {
++				continue
+ 			}
++			cred.Raw = raw
++			if cred.AuthID == "" {
++				cred.AuthID = name
++			}
++			if cred.Name == "" {
++				cred.Name = name
++			}
++			cred.Origin = automation.CredentialOriginDisk
++			return cred, nil
+ 		}
++		return cred, errors.New("credential is unavailable")
++	default:
++		return cred, errors.New("credential origin is unknown; refusing a stale payload")
+ 	}
+-	if loadErr == nil {
+-		loadErr = errors.New("credential is unavailable")
+-	}
+-	return cred, loadErr
+ }
+ 
+ func (hostCredentialSource) Save(ctx context.Context, cred automation.Credential, raw []byte) error {
+@@ -267,10 +321,13 @@ func (hostCredentialSource) Save(ctx context.Context, cred automation.Credential
+ 		return errors.New("credential has no writable auth file name")
+ 	}
+ 	var resp pluginapi.HostAuthSaveResponse
+-	hostErr := hostRPC("host.auth.save", pluginapi.HostAuthSaveRequest{Name: name, JSON: json.RawMessage(raw)}, &resp)
++	hostErr := automationHostRPC("host.auth.save", pluginapi.HostAuthSaveRequest{Name: name, JSON: json.RawMessage(raw)}, &resp)
+ 	if hostErr == nil {
+ 		return nil
+ 	}
++	if detail, denied := hostAuthPolicyDenial(hostErr); denied {
++		return detail
++	}
+ 	dir := knownAuthDir()
+ 	if dir == "" {
+ 		return hostErr
+diff --git a/go/automation_integration_test.go b/go/automation_integration_test.go
+index ae1a23d..e285d6f 100644
+--- a/go/automation_integration_test.go
++++ b/go/automation_integration_test.go
+@@ -166,7 +166,7 @@ func TestManagementRoutesAndManualRun(t *testing.T) {
+ 		"workbuddy:a1.json": raw,
+ 	}}
+ 	source.creds = []automation.Credential{{
+-		Provider: credentialProvider, AuthID: "a1.json", AuthIndex: "idx-1", Name: "a1.json", Label: "Ada", Type: credentialProvider,
++		Provider: credentialProvider, AuthID: "a1.json", AuthIndex: "idx-1", Name: "a1.json", Label: "Ada", Type: credentialProvider, Origin: automation.CredentialOriginTest,
+ 	}}
+ 	automationMu.Lock()
+ 	automationCredentialSource = source
+diff --git a/go/bridge.go b/go/bridge.go
+index badbcf0..aedc5e0 100644
+--- a/go/bridge.go
++++ b/go/bridge.go
+@@ -12,7 +12,7 @@ func init() {
+ 		StoreID: pluginStoreID,
+ 	})
+ 	opencodego.Init(opencodego.HostBridge{
+-		RPC:     hostRPC,
++		RPC:     hostHTTPBridgeRPC,
+ 		AuthDir: knownAuthDir,
+ 		StoreID: pluginStoreID,
+ 	})
+diff --git a/go/dispatch.go b/go/dispatch.go
+index 2bad810..9fcb1e8 100644
+--- a/go/dispatch.go
++++ b/go/dispatch.go
+@@ -476,9 +476,10 @@ func handleMethod(method string, raw []byte) (any, error) {
+ 			return v, nil
+ 		case opencodego.Provider():
+ 			v, err := opencodego.RefreshAuth(r.AuthRefreshRequest, openCodeGoOAuthSender{
+-				hostProxy: r.Host.ProxyURL,
+-				storage:   r.StorageJSON,
+-				metadata:  r.Metadata,
++				hostProxy:  r.Host.ProxyURL,
++				callbackID: r.CallbackID,
++				storage:    r.StorageJSON,
++				metadata:   r.Metadata,
+ 			})
+ 			if err != nil {
+ 				var detail *pluginabi.Error
+@@ -531,6 +532,10 @@ func handleMethod(method string, raw []byte) (any, error) {
+ 		default:
+ 			v, err := refreshCredential(r.AuthRefreshRequest, cpaSender{callbackID: r.CallbackID})
+ 			if err != nil {
++				var detail *pluginabi.Error
++				if errors.As(err, &detail) {
++					return nil, detail
++				}
+ 				var expired *expiredError
+ 				if errors.As(err, &expired) {
+ 					return nil, pluginabi.NewError("reauth_required", err.Error(), http.StatusUnauthorized)
+diff --git a/go/executor.go b/go/executor.go
+index e2a2e73..ceab1ff 100644
+--- a/go/executor.go
++++ b/go/executor.go
+@@ -65,6 +65,7 @@ type requestPlan struct {
+ 	Credential     credential
+ 	EstimateTokens int
+ 	proxy          proxyRoute
++	selector       hostSelector
+ 	markupRepair   bool
+ 	toolAllowlist  map[string]bool
+ }
+@@ -86,6 +87,10 @@ func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPl
+ 	}
+ 	route, routeErr := resolveProxyRoute(req.StorageJSON, meta)
+ 	if routeErr != nil {
++		var detail *pluginabi.Error
++		if errors.As(routeErr, &detail) && detail != nil {
++			return plan, detail
++		}
+ 		return plan, pluginabi.NewError(pluginabi.ErrorCodeRequestScoped,
+ 			"WorkBuddy proxy_url is invalid or uses an unsupported scheme (supported: http, https, socks5, socks5h, direct)", http.StatusBadRequest)
+ 	}
+@@ -149,6 +154,7 @@ func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPl
+ 	plan.Credential = c
+ 	plan.EstimateTokens = estimateTokens(chat, body)
+ 	plan.proxy = route
++	plan.selector = selectorFromSender(sender)
+ 	plan.markupRepair = getConfig().ToolMarkupRepair
+ 	if plan.markupRepair {
+ 		plan.toolAllowlist = toolNameAllowlistFromChat(chat)
+@@ -312,9 +318,7 @@ func openUpstreamStream(plan requestPlan, callbackID string) (hostStreamResponse
+ 	if plan.proxy.enabled {
+ 		return openProxyStream(plan)
+ 	}
+-	var response hostStreamResponse
+-	err := hostRPC("host.http.do_stream", map[string]any{"host_callback_id": callbackID, "request": plan.HTTP}, &response)
+-	return response, err
++	return hostHTTPStreamOpen(callbackID, plan.HTTP, plan.selector)
+ }
+ 
+ // streamPump copies one WorkBuddy event stream into the host stream. Each
+diff --git a/go/host_http.go b/go/host_http.go
+index d530989..5254067 100644
+--- a/go/host_http.go
++++ b/go/host_http.go
+@@ -1,6 +1,7 @@
+ package main
+ 
+ import (
++	"context"
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
+@@ -16,7 +17,116 @@ type httpSender interface {
+ 	Do(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error)
+ }
+ 
+-type cpaSender struct{ callbackID string }
++// hostHTTPCall is the host RPC seam used by host HTTP senders and stream
++// openers. Tests replace it to inspect exact callback payloads without a native
++// host; production uses hostRPC unchanged.
++var hostHTTPCall = hostRPC
++
++type cpaSender struct {
++	callbackID string
++	authID     string
++	authIndex  string
++}
++
++// HostHTTPSelector exposes this sender's credential selector to packages that
++// carry the sender into their own request plans.
++func (s cpaSender) HostHTTPSelector() (string, string) {
++	return strings.TrimSpace(s.authID), strings.TrimSpace(s.authIndex)
++}
++
++// hostSelector is the credential selector attached to a host HTTP callback.
++// Only background/self-test senders carry it; foreground callbacks stay bound
++// to the credential CPA already selected.
++type hostSelector struct {
++	authID    string
++	authIndex string
++}
++
++func (s hostSelector) empty() bool { return s.authID == "" && s.authIndex == "" }
++
++// selectorFromSender reads the optional selector a sender carries.
++func selectorFromSender(sender httpSender) hostSelector {
++	if sender == nil {
++		return hostSelector{}
++	}
++	if carrier, ok := sender.(interface{ HostHTTPSelector() (string, string) }); ok {
++		id, index := carrier.HostHTTPSelector()
++		return hostSelector{authID: strings.TrimSpace(id), authIndex: strings.TrimSpace(index)}
++	}
++	return hostSelector{}
++}
++
++// addHostSelector writes the selector at the top level of a host HTTP RPC
++// payload, only for non-empty fields.
++func addHostSelector(payload map[string]any, selector hostSelector) {
++	if selector.authID != "" {
++		payload["auth_id"] = selector.authID
++	}
++	if selector.authIndex != "" {
++		payload["auth_index"] = selector.authIndex
++	}
++}
++
++// hostHTTPDoPayload builds one host.http.do RPC payload.
++func hostHTTPDoPayload(callbackID string, req pluginapi.HTTPRequest, selector hostSelector) map[string]any {
++	payload := map[string]any{"host_callback_id": callbackID, "request": req}
++	addHostSelector(payload, selector)
++	return payload
++}
++
++// hostHTTPStreamPayload builds one host.http.do_stream RPC payload.
++func hostHTTPStreamPayload(callbackID string, req pluginapi.HTTPRequest, selector hostSelector) map[string]any {
++	payload := map[string]any{"host_callback_id": callbackID, "request": req}
++	addHostSelector(payload, selector)
++	return payload
++}
++
++// hostHTTPStreamOpen opens one host HTTP stream with an optional selector.
++func hostHTTPStreamOpen(callbackID string, req pluginapi.HTTPRequest, selector hostSelector) (hostStreamResponse, error) {
++	var response hostStreamResponse
++	err := hostHTTPCall("host.http.do_stream", hostHTTPStreamPayload(callbackID, req, selector), &response)
++	return response, err
++}
++
++// hostHTTPBridgeRPC routes OpenCode Go's host HTTP callbacks through the
++// replaceable host HTTP seam while every other RPC stays on hostRPC.
++func hostHTTPBridgeRPC(method string, payload any, result any) error {
++	switch method {
++	case pluginabi.MethodHostHTTPDo, pluginabi.MethodHostHTTPDoStream:
++		return hostHTTPCall(method, payload, result)
++	default:
++		return hostRPC(method, payload, result)
++	}
++}
++
++// selfTestSelectorMetadataKey carries an unexported selector value only the
++// plugin's own self-test path can construct; a plain omc_self_test=true flag
++// from outside is not trusted as credential authority.
++const selfTestSelectorMetadataKey = "omc_self_test_selector"
++
++// selfTestSelector is the exact credential selector one self-test attempt
++// carries from the management handler to its sender and stream plan.
++type selfTestSelector struct {
++	authID    string
++	authIndex string
++}
++
++// selfTestSelectorOf extracts the internal selector from request metadata.
++func selfTestSelectorOf(meta map[string]any) (selfTestSelector, bool) {
++	if meta == nil {
++		return selfTestSelector{}, false
++	}
++	selector, ok := meta[selfTestSelectorMetadataKey].(selfTestSelector)
++	if !ok {
++		return selfTestSelector{}, false
++	}
++	selector.authID = strings.TrimSpace(selector.authID)
++	selector.authIndex = strings.TrimSpace(selector.authIndex)
++	if selector.authID == "" && selector.authIndex == "" {
++		return selfTestSelector{}, false
++	}
++	return selector, true
++}
+ 
+ // transportError keeps what the host said about a request that never got an
+ // answer. The cause is the difference between a caller that went away, a host
+@@ -27,13 +137,109 @@ func (e *transportError) Error() string { return e.cause }
+ 
+ func (s cpaSender) Do(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+ 	var out pluginapi.HTTPResponse
+-	err := hostRPC("host.http.do", map[string]any{"host_callback_id": s.callbackID, "request": req}, &out)
++	err := hostHTTPCall("host.http.do", hostHTTPDoPayload(s.callbackID, req, hostSelector{authID: s.authID, authIndex: s.authIndex}), &out)
+ 	if err != nil {
++		var detail *pluginabi.Error
++		if errors.As(err, &detail) && detail != nil {
++			return out, detail
++		}
+ 		return out, &transportError{cause: err.Error()}
+ 	}
+ 	return out, nil
+ }
+ 
++// hostOperationUnsupported accepts only an explicit unsupported-operation
++// signal; an unavailable or denied host callback must never trigger fallback.
++func hostOperationUnsupported(err error) bool {
++	if errors.Is(err, errors.ErrUnsupported) {
++		return true
++	}
++	var detail *pluginabi.Error
++	if errors.As(err, &detail) && detail != nil {
++		switch strings.ToLower(strings.TrimSpace(detail.Code)) {
++		case "unknown_method", "method_not_found", "unsupported_method":
++			return true
++		default:
++			return false
++		}
++	}
++	return err != nil && err.Error() == "unsupported host callback "+pluginabi.MethodHostHTTPOperationOpen
++}
++
++// DoContext is used only by background WorkBuddy jobs. The normal Do path
++// remains callback-bound and unchanged for foreground requests and providers.
++// An operation is opened before sending so cancellation in the check/send
++// window also invalidates the host operation before upstream I/O can start.
++func (s cpaSender) DoContext(ctx context.Context, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++	if ctx == nil {
++		return s.Do(req)
++	}
++	if err := ctx.Err(); err != nil {
++		return pluginapi.HTTPResponse{}, err
++	}
++	var operation struct {
++		ID string `json:"operation_id"`
++	}
++	errOpen := hostHTTPCall(pluginabi.MethodHostHTTPOperationOpen, map[string]any{
++		"host_callback_id": s.callbackID,
++	}, &operation)
++	operation.ID = strings.TrimSpace(operation.ID)
++	cancelOperation := func() {
++		_ = hostHTTPCall(pluginabi.MethodHostHTTPCancel, map[string]any{
++			"host_callback_id": s.callbackID,
++			"operation_id":     operation.ID,
++		}, nil)
++	}
++	if err := ctx.Err(); err != nil {
++		if operation.ID != "" {
++			cancelOperation()
++		}
++		return pluginapi.HTTPResponse{}, err
++	}
++	if errOpen != nil {
++		if !hostOperationUnsupported(errOpen) {
++			return pluginapi.HTTPResponse{}, transportFailure(errOpen)
++		}
++		resp, err := s.Do(req)
++		if cancelErr := ctx.Err(); cancelErr != nil {
++			return pluginapi.HTTPResponse{}, cancelErr
++		}
++		return resp, err
++	}
++	if operation.ID == "" {
++		return pluginapi.HTTPResponse{}, pluginabi.NewError("transport_error", "host HTTP operation returned no ID", http.StatusServiceUnavailable)
++	}
++	done, exited := make(chan struct{}), make(chan struct{})
++	go func() {
++		defer close(exited)
++		select {
++		case <-ctx.Done():
++		case <-done:
++		}
++		if ctx.Err() != nil {
++			cancelOperation()
++		}
++	}()
++	defer func() {
++		close(done)
++		<-exited
++	}()
++	if err := ctx.Err(); err != nil {
++		return pluginapi.HTTPResponse{}, err
++	}
++	payload := hostHTTPDoPayload(s.callbackID, req, hostSelector{authID: s.authID, authIndex: s.authIndex})
++	payload["operation_id"] = operation.ID
++	var resp pluginapi.HTTPResponse
++	err := hostHTTPCall(pluginabi.MethodHostHTTPDo, payload, &resp)
++	if cancelErr := ctx.Err(); cancelErr != nil {
++		return pluginapi.HTTPResponse{}, cancelErr
++	}
++	if err != nil {
++		return resp, transportFailure(err)
++	}
++	return resp, nil
++}
++
+ // transportFailure maps a request that got no answer onto the status a client
+ // should see. A cancellation is the caller's own, not the credential's: CPA reads
+ // 499 as "the client closed the request" and does not rest the account for it.
+@@ -154,6 +360,10 @@ func wbCall(sender httpSender, method, target string, headers http.Header, body
+ 	}
+ 	resp, err := sender.Do(pluginapi.HTTPRequest{Method: method, URL: target, Headers: h, Body: payload})
+ 	if err != nil {
++		var detail *pluginabi.Error
++		if errors.As(err, &detail) && detail != nil {
++			return nil, detail
++		}
+ 		return nil, errors.New("WorkBuddy request failed")
+ 	}
+ 	env, data := parseEnvelope(resp.Body)
+diff --git a/go/host_proxy_routing_test.go b/go/host_proxy_routing_test.go
+new file mode 100644
+index 0000000..0f6aa98
+--- /dev/null
++++ b/go/host_proxy_routing_test.go
+@@ -0,0 +1,774 @@
++package main
++
++import (
++	"encoding/json"
++	"errors"
++	"net/http"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/leoTang1019/omc-free-tier/automation"
++	"github.com/leoTang1019/omc-free-tier/internal/opencodego"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
++)
++
++// selectorTestSender is a stream-path sender that carries an exact selector.
++type selectorTestSender struct {
++	authID    string
++	authIndex string
++	reply     func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error)
++}
++
++func (s *selectorTestSender) Do(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++	if s.reply == nil {
++		return pluginapi.HTTPResponse{}, errors.New("unexpected upstream request")
++	}
++	return s.reply(req)
++}
++
++func (s *selectorTestSender) HostHTTPSelector() (string, string) {
++	return s.authID, s.authIndex
++}
++
++type recordedHostHTTPCall struct {
++	method  string
++	payload map[string]any
++}
++
++// useHostHTTPRecorder replaces the host HTTP RPC seam for one test.
++func useHostHTTPRecorder(t *testing.T, handler func(method string, payload map[string]any, result any) error) *[]recordedHostHTTPCall {
++	t.Helper()
++	old := hostHTTPCall
++	var mu sync.Mutex
++	calls := []recordedHostHTTPCall{}
++	hostHTTPCall = func(method string, payload any, result any) error {
++		fields, _ := payload.(map[string]any)
++		mu.Lock()
++		calls = append(calls, recordedHostHTTPCall{method: method, payload: fields})
++		mu.Unlock()
++		if handler != nil {
++			return handler(method, fields, result)
++		}
++		return nil
++	}
++	t.Cleanup(func() { hostHTTPCall = old })
++	return &calls
++}
++
++func TestResolveProxyRouteBindingMatrix(t *testing.T) {
++	proxyURL := "http://proxy-one.example:8080"
++	_ = proxyURL
++	validHost := func() string { return "proxy-one.example:8080" }
++	cases := []struct {
++		name       string
++		storage    string
++		metadata   map[string]any
++		wantHost   string
++		wantErr    bool
++		wantEnable bool
++	}{
++		{name: "url_only", storage: `{"proxy_url":"http://proxy-one.example:8080"}`, wantEnable: true, wantHost: validHost()},
++		{name: "url_only_metadata_override", storage: `{"proxy_url":"http://proxy-one.example:8080"}`, metadata: map[string]any{"proxy_url": "http://proxy-two.example:8080"}, wantEnable: true, wantHost: "proxy-two.example:8080"},
++		{name: "proxy_only_storage", storage: `{"proxy":"node-a","proxy_url":"http://proxy-one.example:8080"}`},
++		{name: "proxy_only_metadata", storage: `{"proxy_url":"http://proxy-one.example:8080"}`, metadata: map[string]any{"proxy": "node-a"}},
++		{name: "proxy_binding_metadata", storage: `{"proxy_url":"http://proxy-one.example:8080"}`, metadata: map[string]any{"proxy_binding": "node-b"}},
++		{name: "metadata_proxy_overrides_storage_binding", storage: `{"proxy":"node-a","proxy_url":"http://proxy-one.example:8080"}`, metadata: map[string]any{"proxy": "node-b"}},
++		{name: "metadata_binding_empty_and_proxy_set", storage: `{"proxy_url":"http://proxy-one.example:8080"}`, metadata: map[string]any{"proxy": "node-a", "proxy_binding": ""}},
++		{name: "metadata_null_clears_storage_proxy", storage: `{"proxy":"node-a","proxy_url":"http://proxy-one.example:8080"}`, metadata: map[string]any{"proxy": nil}, wantEnable: true, wantHost: validHost()},
++		{name: "metadata_empty_clears_storage_proxy", storage: `{"proxy":"node-a","proxy_url":"http://proxy-one.example:8080"}`, metadata: map[string]any{"proxy": "  "}, wantEnable: true, wantHost: validHost()},
++		{name: "metadata_binding_null_clears_storage_proxy", storage: `{"proxy":"node-a","proxy_url":"http://proxy-one.example:8080"}`, metadata: map[string]any{"proxy_binding": nil}, wantEnable: true, wantHost: validHost()},
++		{name: "storage_proxy_null_falls_back_to_url", storage: `{"proxy":null,"proxy_url":"http://proxy-one.example:8080"}`, wantEnable: true, wantHost: validHost()},
++		{name: "storage_proxy_blank_falls_back_to_url", storage: `{"proxy":"","proxy_url":"http://proxy-one.example:8080"}`, wantEnable: true, wantHost: validHost()},
++		{name: "invalid_storage_number", storage: `{"proxy":42,"proxy_url":"http://proxy-one.example:8080"}`, wantErr: true},
++		{name: "invalid_storage_bool", storage: `{"proxy":false,"proxy_url":"http://proxy-one.example:8080"}`, wantErr: true},
++		{name: "invalid_storage_object", storage: `{"proxy":{},"proxy_url":"http://proxy-one.example:8080"}`, wantErr: true},
++		{name: "invalid_storage_array", storage: `{"proxy":[],"proxy_url":"http://proxy-one.example:8080"}`, wantErr: true},
++		{name: "invalid_metadata_proxy_number", metadata: map[string]any{"proxy": 42}, wantErr: true},
++		{name: "invalid_metadata_proxy_bool", metadata: map[string]any{"proxy": false}, wantErr: true},
++		{name: "invalid_metadata_proxy_object", metadata: map[string]any{"proxy": map[string]any{}}, wantErr: true},
++		{name: "invalid_metadata_proxy_array", metadata: map[string]any{"proxy": []any{}}, wantErr: true},
++		{name: "invalid_metadata_binding_number", metadata: map[string]any{"proxy_binding": 42}, wantErr: true},
++		{name: "invalid_metadata_binding_bool", metadata: map[string]any{"proxy_binding": false}, wantErr: true},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			route, err := resolveProxyRoute([]byte(tc.storage), tc.metadata)
++			if tc.wantErr {
++				var detail *pluginabi.Error
++				if !errors.As(err, &detail) || detail.Code != "invalid_proxy_metadata" || detail.HTTPStatus != http.StatusBadRequest {
++					t.Fatalf("err = %T %v, want invalid_proxy_metadata 400", err, err)
++				}
++				if route.enabled || route.direct || route.url != nil {
++					t.Fatalf("invalid proxy metadata produced route %+v", route)
++				}
++				return
++			}
++			if err != nil {
++				t.Fatalf("resolveProxyRoute error = %v", err)
++			}
++			if route.enabled != tc.wantEnable {
++				t.Fatalf("enabled = %v, want %v (route=%+v)", route.enabled, tc.wantEnable, route)
++			}
++			if !tc.wantEnable {
++				if route.direct || route.url != nil || route.key != "" {
++					t.Fatalf("binding route should stay disabled, got %+v", route)
++				}
++				return
++			}
++			if route.direct || route.url == nil || route.url.Host != tc.wantHost {
++				t.Fatalf("route = %+v, want host %q", route, tc.wantHost)
++			}
++		})
++	}
++}
++
++func TestHostHTTPDoSelectorAndErrorFidelity(t *testing.T) {
++	var calls []recordedHostHTTPCall
++	var mu sync.Mutex
++	old := hostHTTPCall
++	t.Cleanup(func() { hostHTTPCall = old })
++	hostHTTPCall = func(method string, payload any, result any) error {
++		fields, _ := payload.(map[string]any)
++		mu.Lock()
++		calls = append(calls, recordedHostHTTPCall{method: method, payload: fields})
++		mu.Unlock()
++		if out, ok := result.(*pluginapi.HTTPResponse); ok {
++			*out = pluginapi.HTTPResponse{StatusCode: http.StatusOK}
++		}
++		return nil
++	}
++
++	if _, err := (cpaSender{callbackID: "cb-1", authID: "auth-id-1", authIndex: "auth-index-1"}).Do(pluginapi.HTTPRequest{Method: "GET", URL: "https://example.test/a"}); err != nil {
++		t.Fatalf("selector Do error = %v", err)
++	}
++	if _, err := (cpaSender{callbackID: "cb-2"}).Do(pluginapi.HTTPRequest{Method: "GET", URL: "https://example.test/b"}); err != nil {
++		t.Fatalf("plain Do error = %v", err)
++	}
++	if len(calls) != 2 || calls[0].method != "host.http.do" || calls[1].method != "host.http.do" {
++		t.Fatalf("host calls = %+v", calls)
++	}
++	if calls[0].payload["host_callback_id"] != "cb-1" || calls[0].payload["auth_id"] != "auth-id-1" || calls[0].payload["auth_index"] != "auth-index-1" {
++		t.Fatalf("selector payload = %#v", calls[0].payload)
++	}
++	if _, ok := calls[0].payload["request"]; !ok {
++		t.Fatalf("request missing from payload %#v", calls[0].payload)
++	}
++	for _, key := range []string{"auth_id", "auth_index"} {
++		if _, ok := calls[1].payload[key]; ok {
++			t.Fatalf("foreground payload carried %s: %#v", key, calls[1].payload)
++		}
++	}
++
++	// Host errors must keep status, code, message and RetryAfterSeconds.
++	for _, tc := range []struct {
++		status     int
++		retryAfter int
++	}{
++		{status: http.StatusServiceUnavailable, retryAfter: 17},
++		{status: http.StatusForbidden, retryAfter: 0},
++	} {
++		detail := &pluginabi.Error{
++			Code:              "proxy_unavailable",
++			Message:           "proxy is unavailable for the requested credential",
++			HTTPStatus:        tc.status,
++			RetryAfterSeconds: tc.retryAfter,
++			Retryable:         true,
++			CredentialScoped:  true,
++		}
++		hostHTTPCall = func(string, any, any) error { return detail }
++		_, err := (cpaSender{callbackID: "cb", authID: "id", authIndex: "index"}).Do(pluginapi.HTTPRequest{Method: "GET", URL: "https://example.test"})
++		var got *pluginabi.Error
++		if !errors.As(err, &got) || got.Code != detail.Code || got.HTTPStatus != tc.status || got.Message != detail.Message || got.RetryAfterSeconds != tc.retryAfter {
++			t.Fatalf("cpaSender error = %T %v, want %+v", err, err, detail)
++		}
++		mapped := transportFailure(err)
++		var mappedDetail *pluginabi.Error
++		if !errors.As(mapped, &mappedDetail) || mappedDetail.HTTPStatus != tc.status || mappedDetail.RetryAfterSeconds != tc.retryAfter || mappedDetail.Code != detail.Code {
++			t.Fatalf("transportFailure = %T %v, want %+v", mapped, mapped, detail)
++		}
++	}
++
++	wbDetail := &pluginabi.Error{Code: "proxy_unavailable", Message: "proxy unavailable", HTTPStatus: http.StatusServiceUnavailable, RetryAfterSeconds: 9}
++	wbSender := &fakeSender{reply: func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++		return pluginapi.HTTPResponse{}, wbDetail
++	}}
++	_, err := wbCall(wbSender, "GET", "https://example.test/call", nil, nil)
++	var gotWB *pluginabi.Error
++	if !errors.As(err, &gotWB) || gotWB.Code != wbDetail.Code || gotWB.HTTPStatus != wbDetail.HTTPStatus || gotWB.RetryAfterSeconds != wbDetail.RetryAfterSeconds || gotWB.Message != wbDetail.Message {
++		t.Fatalf("wbCall error = %T %v, want %+v", err, err, wbDetail)
++	}
++
++	var _ func(string, any, any) error = hostHTTPCall
++}
++
++// providerStreamCase describes one provider's real stream entrypoint.
++type providerStreamCase struct {
++	name    string
++	model   string
++	storage func(t *testing.T) []byte
++	setup   func(t *testing.T)
++	reply   func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error)
++	call    func(t *testing.T, sender httpSender) error
++}
++
++func providerStreamCases() []providerStreamCase {
++	wbListing := func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++		return jsonReply(http.StatusOK, `{"code":0,"data":{"agents":[{"name":"cli","models":["glm-5.3"]}],"models":[{"id":"glm-5.3"}]}}`), nil
++	}
++	msListing := func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++		if strings.HasSuffix(req.URL, modelScopeModelsPath) {
++			return jsonReply(http.StatusOK, `{"data":[{"id":"ZhipuAI/GLM-5.2"}]}`), nil
++		}
++		return pluginapi.HTTPResponse{}, errors.New("unexpected request")
++	}
++	snListing := func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++		if strings.HasSuffix(req.URL, "/models") {
++			return jsonReply(http.StatusOK, `{"data":[{"id":"sensenova-6.9-flash","context_length":1048576,"max_output_length":393216,"input_modalities":["text"],"output_modalities":["text"]}]}`), nil
++		}
++		return pluginapi.HTTPResponse{}, errors.New("unexpected request")
++	}
++	ocListing := func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++		if strings.HasSuffix(req.URL, "/v1/models") {
++			return jsonReply(http.StatusOK, `{"object":"list","data":[{"id":"glm-5.3","name":"GLM-5.3","type":"chat","modalities":{"input":["text"],"output":["text"]},"capabilities":{"tools":{"supported":true}},"limit":{"context":100000,"output":8192},"api":{"chat-completions":{}}}]}`), nil
++		}
++		return pluginapi.HTTPResponse{}, errors.New("unexpected request")
++	}
++	return []providerStreamCase{
++		{
++			name:  "workbuddy",
++			model: "glm-5.3",
++			setup: func(t *testing.T) { resetPluginState() },
++			storage: func(t *testing.T) []byte {
++				return wbCredJSON(t, siteWorkBuddy, "", time.Now().Add(time.Hour), nil)
++			},
++			reply: wbListing,
++			call: func(t *testing.T, sender httpSender) error {
++				_, err := executeStream(pluginapi.ExecutorRequest{
++					Model:       "glm-5.3",
++					Payload:     []byte(`{"model":"glm-5.3","messages":[{"role":"user","content":"hi"}]}`),
++					StorageJSON: wbCredJSON(t, siteWorkBuddy, "", time.Now().Add(time.Hour), nil),
++				}, "cb", "dst", sender)
++				return err
++			},
++		},
++		{
++			name:  "minimax-code",
++			model: "minimax-code/MiniMax-M3",
++			setup: func(t *testing.T) { resetPluginState() },
++			storage: func(t *testing.T) []byte {
++				return miniMaxCodeTestCredential("cn")
++			},
++			call: func(t *testing.T, sender httpSender) error {
++				_, err := executeMiniMaxCodeStream(pluginapi.ExecutorRequest{
++					Model:       "minimax-code/MiniMax-M3",
++					Payload:     []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
++					StorageJSON: miniMaxCodeTestCredential("cn"),
++				}, "cb", "dst", sender)
++				return err
++			},
++		},
++		{
++			name:  "modelscope",
++			model: "modelscope/zhipuai/glm-5.2",
++			setup: func(t *testing.T) {
++				resetPluginState()
++				resetModelScopeTestState(t)
++			},
++			storage: func(t *testing.T) []byte { return modelScopeTestCredential("Lab") },
++			reply:   msListing,
++			call: func(t *testing.T, sender httpSender) error {
++				_, err := executeModelScopeStream(pluginapi.ExecutorRequest{
++					Model:       "modelscope/zhipuai/glm-5.2",
++					Payload:     []byte(`{"model":"modelscope/zhipuai/glm-5.2","messages":[{"role":"user","content":"hi"}]}`),
++					StorageJSON: modelScopeTestCredential("Lab"),
++				}, "cb", "dst", sender)
++				return err
++			},
++		},
++		{
++			name:  "sensenova",
++			model: "sensenova-6.9-flash",
++			setup: func(t *testing.T) {
++				resetPluginState()
++				resetSenseNovaTestState(t)
++			},
++			storage: func(t *testing.T) []byte { return senseNovaTestCredential(t, "Lab") },
++			reply:   snListing,
++			call: func(t *testing.T, sender httpSender) error {
++				_, err := executeSenseNovaStream(pluginapi.ExecutorRequest{
++					Model:       "sensenova-6.9-flash",
++					Payload:     []byte(`{"model":"sensenova-6.9-flash","messages":[{"role":"user","content":"hi"}]}`),
++					StorageJSON: senseNovaTestCredential(t, "Lab"),
++				}, "cb", "dst", sender)
++				return err
++			},
++		},
++		{
++			name:  "opencode-go",
++			model: "glm-5.3",
++			setup: func(t *testing.T) {
++				resetPluginState()
++				commit, err := opencodego.PrepareRootConfig([]byte("{}"))
++				if err != nil {
++					t.Fatal(err)
++				}
++				commit()
++			},
++			storage: func(t *testing.T) []byte {
++				raw, _ := json.Marshal(map[string]any{"type": "opencode-go", "access_token": "oc-test-token", "org_id": "org_test"})
++				return raw
++			},
++			reply: ocListing,
++			call: func(t *testing.T, sender httpSender) error {
++				raw, _ := json.Marshal(map[string]any{"type": "opencode-go", "access_token": "oc-test-token", "org_id": "org_test"})
++				_, err := opencodego.ExecuteStream(pluginapi.ExecutorRequest{
++					AuthID:       "stream-test",
++					AuthProvider: "opencode-go",
++					Model:        "glm-5.3",
++					Format:       "openai",
++					Payload:      []byte(`{"model":"glm-5.3","messages":[{"role":"user","content":"hi"}]}`),
++					StorageJSON:  raw,
++				}, "cb", "dst", sender)
++				return err
++			},
++		},
++	}
++}
++
++func TestProviderStreamsCarryExactSelectorOnlyForBackgroundSender(t *testing.T) {
++	for _, tc := range providerStreamCases() {
++		for _, withSelector := range []bool{true, false} {
++			name := tc.name + "/foreground"
++			if withSelector {
++				name = tc.name + "/selector"
++			}
++			t.Run(name, func(t *testing.T) {
++				tc.setup(t)
++				calls := useHostHTTPRecorder(t, func(string, map[string]any, any) error {
++					return pluginabi.NewError("proxy_unavailable", "proxy unavailable", http.StatusServiceUnavailable)
++				})
++				sender := &selectorTestSender{authID: "exact-auth-id", authIndex: "exact-auth-index", reply: tc.reply}
++				if !withSelector {
++					sender.authID, sender.authIndex = "", ""
++				}
++				if err := tc.call(t, sender); err == nil {
++					t.Fatal("expected host stream error")
++				}
++				var streamPayload map[string]any
++				for _, call := range *calls {
++					if call.method == "host.http.do_stream" {
++						streamPayload = call.payload
++						break
++					}
++				}
++				if streamPayload == nil {
++					t.Fatalf("no host.http.do_stream call captured: %+v", *calls)
++				}
++				if withSelector {
++					if streamPayload["auth_id"] != "exact-auth-id" || streamPayload["auth_index"] != "exact-auth-index" {
++						t.Fatalf("stream payload selector = %#v", streamPayload)
++					}
++				} else {
++					for _, key := range []string{"auth_id", "auth_index"} {
++						if _, ok := streamPayload[key]; ok {
++							t.Fatalf("foreground stream payload carried %s: %#v", key, streamPayload)
++						}
++					}
++				}
++			})
++		}
++	}
++}
++
++func TestSelfTestExecutorUsesExactSelectorAcrossProviders(t *testing.T) {
++	type selfTestProviderCase struct {
++		provider     string
++		model        string
++		storage      func(t *testing.T) []byte
++		setup        func(t *testing.T)
++		authID       string
++		authIndex    string
++		authProvider string
++	}
++	ocStorage := func(t *testing.T) []byte {
++		raw, _ := json.Marshal(map[string]any{"type": "opencode-go", "access_token": "oc-test-token", "org_id": "org_test"})
++		return raw
++	}
++	cases := []selfTestProviderCase{
++		{
++			provider: siteWorkBuddy, model: "glm-5.3", authProvider: siteWorkBuddy,
++			setup:   func(t *testing.T) { resetPluginState() },
++			storage: func(t *testing.T) []byte { return wbCredJSON(t, siteWorkBuddy, "", time.Now().Add(time.Hour), nil) },
++			authID:  "wb-auth-id", authIndex: "wb-auth-index",
++		},
++		{
++			provider: miniMaxCodeProvider, model: "minimax-code/MiniMax-M3", authProvider: miniMaxCodeProvider,
++			setup:   func(t *testing.T) { resetPluginState() },
++			storage: func(t *testing.T) []byte { return miniMaxCodeTestCredential("cn") },
++			authID:  "mm-auth-id", authIndex: "mm-auth-index",
++		},
++		{
++			provider: senseNovaProvider, model: "sensenova-6.9-flash", authProvider: senseNovaProvider,
++			setup:   func(t *testing.T) { resetPluginState(); resetSenseNovaTestState(t) },
++			storage: func(t *testing.T) []byte { return senseNovaTestCredential(t, "Lab") },
++			authID:  "sn-auth-id", authIndex: "sn-auth-index",
++		},
++		{
++			provider: modelScopeProvider, model: "modelscope/zhipuai/glm-5.2", authProvider: modelScopeProvider,
++			setup:   func(t *testing.T) { resetPluginState(); resetModelScopeTestState(t) },
++			storage: func(t *testing.T) []byte { return modelScopeTestCredential("Lab") },
++			authID:  "ms-auth-id", authIndex: "ms-auth-index",
++		},
++		{
++			provider: opencodego.Provider(), model: "glm-5.3", authProvider: opencodego.Provider(),
++			setup: func(t *testing.T) {
++				resetPluginState()
++				commit, err := opencodego.PrepareRootConfig([]byte("{}"))
++				if err != nil {
++					t.Fatal(err)
++				}
++				commit()
++			},
++			storage: ocStorage,
++			authID:  "oc-auth-id", authIndex: "oc-auth-index",
++		},
++	}
++	for _, tc := range cases {
++		t.Run(tc.provider+"/selector", func(t *testing.T) {
++			tc.setup(t)
++			calls := useHostHTTPRecorder(t, func(string, map[string]any, any) error {
++				return pluginabi.NewError("proxy_unavailable", "proxy unavailable", http.StatusServiceUnavailable)
++			})
++			req := pluginapi.ExecutorRequest{
++				AuthID:       tc.authID,
++				AuthProvider: tc.authProvider,
++				Model:        tc.model,
++				Payload:      []byte(`{"model":"` + tc.model + `","messages":[{"role":"user","content":"hi"}]}`),
++				StorageJSON:  tc.storage(t),
++				Metadata: map[string]any{
++					"omc_self_test":             true,
++					selfTestSelectorMetadataKey: selfTestSelector{authID: tc.authID, authIndex: tc.authIndex},
++				},
++			}
++			if _, err := runSelfTestExecutor(req, "cb-selftest"); err == nil {
++				t.Fatal("expected host error")
++			}
++			found := false
++			for _, call := range *calls {
++				if call.method != "host.http.do" {
++					continue
++				}
++				if call.payload["host_callback_id"] != "cb-selftest" || call.payload["auth_id"] != tc.authID || call.payload["auth_index"] != tc.authIndex {
++					t.Fatalf("self-test do payload = %#v", call.payload)
++				}
++				found = true
++			}
++			if !found {
++				t.Fatalf("no host.http.do call captured: %+v", *calls)
++			}
++		})
++		t.Run(tc.provider+"/untrusted-flag", func(t *testing.T) {
++			tc.setup(t)
++			calls := useHostHTTPRecorder(t, func(string, map[string]any, any) error {
++				return pluginabi.NewError("proxy_unavailable", "proxy unavailable", http.StatusServiceUnavailable)
++			})
++			req := pluginapi.ExecutorRequest{
++				AuthID:       tc.authID,
++				AuthProvider: tc.authProvider,
++				Model:        tc.model,
++				Payload:      []byte(`{"model":"` + tc.model + `","messages":[{"role":"user","content":"hi"}]}`),
++				StorageJSON:  tc.storage(t),
++				Metadata:     map[string]any{"omc_self_test": true},
++			}
++			if _, err := runSelfTestExecutor(req, "cb-untrusted"); err == nil {
++				t.Fatal("expected host error")
++			}
++			found := false
++			for _, call := range *calls {
++				if call.method != "host.http.do" {
++					continue
++				}
++				for _, key := range []string{"auth_id", "auth_index"} {
++					if _, ok := call.payload[key]; ok {
++						t.Fatalf("untrusted self-test flag carried %s: %#v", key, call.payload)
++					}
++				}
++				found = true
++			}
++			if !found {
++				t.Fatalf("no host.http.do call captured: %+v", *calls)
++			}
++		})
++	}
++}
++
++func TestSelfTestRequestCarriesExactIdentityAndProxyFailuresStayNonModel(t *testing.T) {
++	resetPluginState()
++	storage := testCredential(siteWorkBuddy)
++	var captured pluginapi.ExecutorRequest
++	cred := automation.Credential{AuthID: "wb-auth-id", AuthIndex: "idx-1", Label: "main", Provider: siteWorkBuddy}
++	selfTestSeams(t,
++		[]automation.Credential{cred},
++		func(loaded automation.Credential) (automation.Credential, error) {
++			loaded.Raw = storage
++			return loaded, nil
++		},
++		func(req pluginapi.ExecutorRequest, callbackID string) (pluginapi.ExecutorResponse, error) {
++			captured = req
++			return selfTestChatReply("OK"), nil
++		},
++	)
++	resp, _ := selfTestCall(t, `{"provider":"workbuddy","model":"claude-opus-4-6"}`)
++	if result := selfTestBody(t, resp); !result.OK {
++		t.Fatalf("self-test result = %+v", result)
++	}
++	if captured.AuthID != "wb-auth-id" {
++		t.Fatalf("captured request auth id = %q", captured.AuthID)
++	}
++	selector, ok := selfTestSelectorOf(captured.Metadata)
++	if !ok || selector.authID != "wb-auth-id" || selector.authIndex != "idx-1" {
++		t.Fatalf("captured selector = %+v ok=%v request=%+v", selector, ok, captured)
++	}
++
++	for _, status := range []int{http.StatusServiceUnavailable, http.StatusForbidden} {
++		t.Run(http.StatusText(status), func(t *testing.T) {
++			selfTestSeams(t,
++				[]automation.Credential{cred},
++				func(loaded automation.Credential) (automation.Credential, error) {
++					loaded.Raw = storage
++					return loaded, nil
++				},
++				func(pluginapi.ExecutorRequest, string) (pluginapi.ExecutorResponse, error) {
++					return pluginapi.ExecutorResponse{}, &pluginabi.Error{
++						Code:              "proxy_unavailable",
++						Message:           "proxy is unavailable for the requested credential",
++						HTTPStatus:        status,
++						RetryAfterSeconds: 5,
++					}
++				},
++			)
++			resp, _ := selfTestCall(t, `{"provider":"workbuddy","model":"claude-opus-4-6"}`)
++			result := selfTestBody(t, resp)
++			if result.OK || result.FailureKind == selfTestFailureModelUnavailable || result.FailureKind != selfTestFailureNetwork {
++				t.Fatalf("proxy failure classified as %+v", result)
++			}
++			if result.Status != status || !strings.Contains(result.Error, "proxy is unavailable") {
++				t.Fatalf("proxy failure status/error = %+v", result)
++			}
++		})
++	}
++}
++
++// callProviderBusinessStream invokes each provider's real stream entrypoint.
++func callProviderBusinessStream(req pluginapi.ExecutorRequest, sender httpSender) error {
++	var err error
++	switch req.AuthProvider {
++	case miniMaxCodeProvider:
++		_, err = executeMiniMaxCodeStream(req, "cb-business", "dst", sender)
++	case modelScopeProvider:
++		_, err = executeModelScopeStream(req, "cb-business", "dst", sender)
++	case senseNovaProvider:
++		_, err = executeSenseNovaStream(req, "cb-business", "dst", sender)
++	case opencodego.Provider():
++		_, err = opencodego.ExecuteStream(req, "cb-business", "dst", sender)
++	default:
++		_, err = executeStream(req, "cb-business", "dst", sender)
++	}
++	return err
++}
++
++// providerBusinessRequest builds a bound-pool request with an internal self-test
++// selector; the legacy proxy URL must never become a local transport.
++func providerBusinessRequest(t *testing.T, tc providerStreamCase) pluginapi.ExecutorRequest {
++	t.Helper()
++	storage := strings.TrimSpace(string(tc.storage(t)))
++	return pluginapi.ExecutorRequest{
++		AuthID:       "target-" + tc.name,
++		AuthProvider: tc.name,
++		Model:        tc.model,
++		Format:       "openai",
++		StorageJSON:  []byte(`{"proxy":"pool-A","proxy_url":"http://static.invalid:3333",` + storage[1:]),
++		Payload:      []byte(`{"model":"` + tc.model + `","messages":[{"role":"user","content":"hi"}]}`),
++		Metadata: map[string]any{
++			"omc_self_test":             true,
++			selfTestSelectorMetadataKey: selfTestSelector{authID: "target-" + tc.name, authIndex: "idx-" + tc.name},
++		},
++	}
++}
++
++// TestProviderBusinessHostErrorFidelity checks actual business RPC failures
++// after successful discovery, including foreground streams and self-test results.
++func TestProviderBusinessHostErrorFidelity(t *testing.T) {
++	failures := []pluginabi.Error{
++		{Code: "proxy_unavailable", Message: "proxy is unavailable for the requested credential", HTTPStatus: 503, RetryAfterSeconds: 17},
++		{Code: "proxy_override_disabled", Message: "proxy override is disabled", HTTPStatus: 403},
++		{Code: "auth_disabled", Message: "credential is disabled", HTTPStatus: 403, RetryAfterSeconds: 11},
++		{Code: "auth_access_denied", Message: "credential access denied", HTTPStatus: 403, RetryAfterSeconds: 7},
++	}
++	for _, tc := range providerStreamCases() {
++		for _, scenario := range []string{"do", "do_stream", "attempt", "bound_do", "bound_stream"} {
++			for _, failure := range failures {
++				t.Run(tc.name+"/"+scenario+"/"+failure.Code, func(t *testing.T) {
++					tc.setup(t)
++					staticCalls := 0
++					useProxySpy(t, roundTripperFunc(func(*http.Request) (*http.Response, error) {
++						staticCalls++
++						return nil, errors.New("local transport denied")
++					}))
++					req := providerBusinessRequest(t, tc)
++					stream := strings.HasSuffix(scenario, "stream")
++					bound := strings.HasPrefix(scenario, "bound")
++					businessCalls := 0
++					useHostHTTPRecorder(t, func(method string, fields map[string]any, result any) error {
++						if fields["host_callback_id"] != "cb-business" {
++							t.Errorf("callback = %v", fields["host_callback_id"])
++						}
++						if bound {
++							for _, key := range []string{"auth_id", "auth_index"} {
++								if _, ok := fields[key]; ok {
++									t.Errorf("bound callback carried %s", key)
++								}
++							}
++						} else if fields["auth_id"] != req.AuthID || fields["auth_index"] != "idx-"+tc.name {
++							t.Errorf("selector = %#v", fields)
++						}
++						httpReq := fields["request"].(pluginapi.HTTPRequest)
++						if strings.HasSuffix(httpReq.URL, "/chat/completions") || strings.HasSuffix(httpReq.URL, "/messages") {
++							businessCalls++
++							if (method == "host.http.do_stream") != stream {
++								t.Errorf("business method = %s, stream = %v", method, stream)
++							}
++							return &failure
++						}
++						if tc.reply == nil {
++							t.Error("unexpected discovery request")
++							return &failure
++						}
++						reply, err := tc.reply(httpReq)
++						*result.(*pluginapi.HTTPResponse) = reply
++						return err
++					})
++					if bound {
++						// JSON-like metadata cannot forge the private selector type.
++						req.Metadata[selfTestSelectorMetadataKey] = map[string]any{"auth_id": "fake", "auth_index": "fake"}
++					}
++					var err error
++					switch {
++					case scenario == "attempt":
++						candidate := selfTestCandidate{cred: automation.Credential{AuthID: req.AuthID, AuthIndex: "idx-" + tc.name, Provider: tc.name}, storage: req.StorageJSON}
++						out := runSelfTestAttempt(tc.name, tc.model, req.Payload, candidate, "cb-business", time.Minute)
++						wantKind := selfTestFailureNetwork
++						if failure.Code == "auth_disabled" || failure.Code == "auth_access_denied" {
++							wantKind = selfTestFailureAuth
++						}
++						if out.OK || out.Status != failure.HTTPStatus || out.Error != failure.Message || out.FailureKind != wantKind {
++							t.Errorf("attempt = %+v, want status=%d message=%q kind=%s", out, failure.HTTPStatus, failure.Message, wantKind)
++						}
++					case stream:
++						sender := cpaSender{callbackID: "cb-business"}
++						if !bound {
++							sender.authID, sender.authIndex = req.AuthID, "idx-"+tc.name
++						}
++						err = callProviderBusinessStream(req, sender)
++					default:
++						_, err = runSelfTestExecutor(req, "cb-business")
++					}
++					if scenario != "attempt" {
++						var got *pluginabi.Error
++						if !errors.As(err, &got) || got == nil || *got != failure {
++							t.Errorf("business error = %+v, want %+v", got, failure)
++						}
++					}
++					if businessCalls != 1 || staticCalls != 0 {
++						t.Errorf("business RPCs=%d local transports=%d, want 1/0", businessCalls, staticCalls)
++					}
++				})
++			}
++		}
++	}
++}
++
++// TestSelfTestLegacyInvalidProxyURLKeepsExecutorClassification preserves the
++// WorkBuddy executor's legacy static-route error without any network request.
++func TestSelfTestLegacyInvalidProxyURLKeepsExecutorClassification(t *testing.T) {
++	resetPluginState()
++	tc := providerStreamCases()[0]
++	req := providerBusinessRequest(t, tc)
++	req.StorageJSON = wbCredJSON(t, siteWorkBuddy, "", time.Now().Add(time.Hour), map[string]any{
++		"proxy_url": "ftp://static.invalid:3333",
++	})
++	spy := useProxySpy(t, roundTripperFunc(func(*http.Request) (*http.Response, error) {
++		return nil, errors.New("local transport denied")
++	}))
++	calls := useHostHTTPRecorder(t, func(string, map[string]any, any) error {
++		return errors.New("host transport denied")
++	})
++	_, baseErr := execute(req, cpaSender{callbackID: "cb-legacy"})
++	var base *pluginabi.Error
++	if !errors.As(baseErr, &base) || base.HTTPStatus != http.StatusBadRequest || base.Code != pluginabi.ErrorCodeRequestScoped {
++		t.Fatalf("executor error = %+v, want request_scoped 400", base)
++	}
++	_, err := runSelfTestExecutor(req, "cb-legacy")
++	var got *pluginabi.Error
++	if !errors.As(err, &got) || got == nil || *got != *base {
++		t.Fatalf("self-test error = %+v, want executor error %+v", got, base)
++	}
++	candidate := selfTestCandidate{
++		cred:    automation.Credential{AuthID: req.AuthID, AuthIndex: "idx-legacy", Provider: tc.name},
++		storage: req.StorageJSON,
++	}
++	out := runSelfTestAttempt(tc.name, tc.model, req.Payload, candidate, "cb-legacy", time.Minute)
++	if out.OK || out.Status != http.StatusBadRequest || out.FailureKind != selfTestFailureInvalidResponse || out.Error != base.Message {
++		t.Fatalf("legacy invalid URL attempt = %+v", out)
++	}
++	if len(*calls) != 0 || spy.count() != 0 {
++		t.Fatalf("legacy invalid URL host RPCs=%d local transports=%d, want 0/0", len(*calls), spy.count())
++	}
++}
++
++// TestSelfTestInvalidProxyRejectsBeforeHostRPC keeps malformed storage and auth
++// metadata fail-closed for all five providers, before model discovery can send.
++func TestSelfTestInvalidProxyRejectsBeforeHostRPC(t *testing.T) {
++	for _, tc := range providerStreamCases() {
++		for _, source := range []string{"storage", "auth_metadata_proxy", "auth_metadata_binding", "attempt"} {
++			t.Run(tc.name+"/"+source, func(t *testing.T) {
++				tc.setup(t)
++				staticCalls := 0
++				useProxySpy(t, roundTripperFunc(func(*http.Request) (*http.Response, error) {
++					staticCalls++
++					return nil, errors.New("local transport denied")
++				}))
++				req := providerBusinessRequest(t, tc)
++				if source == "auth_metadata_proxy" {
++					req.AuthMetadata = map[string]any{"proxy": false}
++				} else if source == "auth_metadata_binding" {
++					req.AuthMetadata = map[string]any{"proxy_binding": false}
++				} else {
++					req.StorageJSON = []byte(strings.Replace(string(req.StorageJSON), `"proxy":"pool-A"`, `"proxy":false`, 1))
++				}
++				calls := useHostHTTPRecorder(t, func(string, map[string]any, any) error {
++					return pluginabi.NewError("unexpected_host_call", "invalid metadata reached host", 500)
++				})
++				if source == "attempt" {
++					candidate := selfTestCandidate{cred: automation.Credential{AuthID: req.AuthID, AuthIndex: "idx-" + tc.name, Provider: tc.name}, storage: req.StorageJSON}
++					out := runSelfTestAttempt(tc.name, tc.model, req.Payload, candidate, "cb-business", time.Minute)
++					if out.OK || out.Status != 400 || out.Error != "invalid proxy metadata" || out.FailureKind == selfTestFailureModelUnavailable {
++						t.Errorf("invalid proxy attempt = %+v", out)
++					}
++				} else {
++					_, err := runSelfTestExecutor(req, "cb-business")
++					var got *pluginabi.Error
++					if !errors.As(err, &got) || got == nil || got.Code != "invalid_proxy_metadata" || got.HTTPStatus != 400 {
++						t.Errorf("invalid proxy error = %+v", got)
++					}
++				}
++				if len(*calls) != 0 || staticCalls != 0 {
++					t.Errorf("invalid proxy RPCs=%d local transports=%d, want 0/0", len(*calls), staticCalls)
++				}
++			})
++		}
++	}
++}
+diff --git a/go/internal/opencodego/credential.go b/go/internal/opencodego/credential.go
+index 7ee5c89..1b1aa92 100644
+--- a/go/internal/opencodego/credential.go
++++ b/go/internal/opencodego/credential.go
+@@ -388,6 +388,10 @@ func renewOnce(c credential, cfg config, sender httpSender) (credential, error)
+ 		Body: body,
+ 	})
+ 	if err != nil {
++		var detail *pluginabi.Error
++		if errors.As(err, &detail) {
++			return credential{}, detail
++		}
+ 		return credential{}, pluginabi.NewError("refresh_error", "OpenCode Go token refresh is temporarily unavailable", http.StatusServiceUnavailable)
+ 	}
+ 	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+diff --git a/go/internal/opencodego/executor.go b/go/internal/opencodego/executor.go
+index a884c7d..508f2d1 100644
+--- a/go/internal/opencodego/executor.go
++++ b/go/internal/opencodego/executor.go
+@@ -51,6 +51,7 @@ type requestPlan struct {
+ 	OriginalOpenAI []byte
+ 	WirePayload    []byte
+ 	Stream         bool
++	selector       hostSelector
+ }
+ 
+ func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender, stream bool) (requestPlan, error) {
+@@ -157,6 +158,7 @@ func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender, stream boo
+ 		OriginalOpenAI: normalized,
+ 		WirePayload:    wirePayload,
+ 		Stream:         stream,
++		selector:       selectorFromSender(sender),
+ 	}, nil
+ }
+ 
+@@ -363,7 +365,12 @@ func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, s
+ 		plan.HTTP.URL = strings.TrimSuffix(plan.HTTP.URL, ":generateContent") + ":streamGenerateContent?alt=sse"
+ 	}
+ 	release := acquireGate(req.AuthID)
+-	response, err := openHTTPStream(callbackID, plan.HTTP)
++	var response hostStreamResponse
++	if !plan.selector.empty() {
++		response, err = openHTTPStreamWithSelector(callbackID, plan.HTTP, plan.selector)
++	} else {
++		response, err = openHTTPStream(callbackID, plan.HTTP)
++	}
+ 	if err != nil {
+ 		release()
+ 		return nil, transportFailure(err)
+diff --git a/go/internal/opencodego/host_http.go b/go/internal/opencodego/host_http.go
+index 943a1fb..87d788a 100644
+--- a/go/internal/opencodego/host_http.go
++++ b/go/internal/opencodego/host_http.go
+@@ -19,12 +19,57 @@ type httpSender interface {
+ 
+ type cpaSender struct {
+ 	callbackID string
++	authID     string
++	authIndex  string
++}
++
++// HostHTTPSelector exposes this sender's credential selector to this package's
++// request plans.
++func (s cpaSender) HostHTTPSelector() (string, string) {
++	return strings.TrimSpace(s.authID), strings.TrimSpace(s.authIndex)
++}
++
++// hostSelector is the credential selector attached to one host HTTP callback.
++type hostSelector struct {
++	authID    string
++	authIndex string
++}
++
++func (s hostSelector) empty() bool { return s.authID == "" && s.authIndex == "" }
++
++// selectorFromSender reads the optional selector a sender carries.
++func selectorFromSender(sender httpSender) hostSelector {
++	if sender == nil {
++		return hostSelector{}
++	}
++	if carrier, ok := sender.(interface{ HostHTTPSelector() (string, string) }); ok {
++		id, index := carrier.HostHTTPSelector()
++		return hostSelector{authID: strings.TrimSpace(id), authIndex: strings.TrimSpace(index)}
++	}
++	return hostSelector{}
++}
++
++// addHostSelector writes the selector at the top level of a host HTTP payload,
++// only for non-empty fields.
++func addHostSelector(payload map[string]any, selector hostSelector) {
++	if selector.authID != "" {
++		payload["auth_id"] = selector.authID
++	}
++	if selector.authIndex != "" {
++		payload["auth_index"] = selector.authIndex
++	}
+ }
+ 
+ func (s cpaSender) Do(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+ 	var out pluginapi.HTTPResponse
+-	err := hostRPC("host.http.do", map[string]any{"host_callback_id": s.callbackID, "request": req}, &out)
++	payload := map[string]any{"host_callback_id": s.callbackID, "request": req}
++	addHostSelector(payload, hostSelector{authID: s.authID, authIndex: s.authIndex})
++	err := hostRPC("host.http.do", payload, &out)
+ 	if err != nil {
++		var detail *pluginabi.Error
++		if errors.As(err, &detail) && detail != nil {
++			return out, detail
++		}
+ 		return out, &transportError{cause: err.Error()}
+ 	}
+ 	return out, nil
+@@ -119,6 +164,19 @@ var openHTTPStream = func(callbackID string, request pluginapi.HTTPRequest) (hos
+ 	return response, err
+ }
+ 
++// openHTTPStreamWithSelector opens a host stream carrying the exact selector
++// for background/self-test requests.
++func openHTTPStreamWithSelector(callbackID string, request pluginapi.HTTPRequest, selector hostSelector) (hostStreamResponse, error) {
++	var response hostStreamResponse
++	payload := map[string]any{
++		"host_callback_id": callbackID,
++		"request":          request,
++	}
++	addHostSelector(payload, selector)
++	err := hostRPC("host.http.do_stream", payload, &response)
++	return response, err
++}
++
+ var (
+ 	readStreamChunk     = readHostStream
+ 	emitStreamFrame     = emitStreamChunk
+diff --git a/go/minimax_code_executor.go b/go/minimax_code_executor.go
+index 28f0011..5cd553b 100644
+--- a/go/minimax_code_executor.go
++++ b/go/minimax_code_executor.go
+@@ -53,6 +53,7 @@ type miniMaxCodeRequestPlan struct {
+ 	HTTP       pluginapi.HTTPRequest
+ 	Model      miniMaxCodeModel
+ 	Credential miniMaxCodeCredential
++	selector   hostSelector
+ }
+ 
+ func miniMaxCodeSessionID(req pluginapi.ExecutorRequest) string {
+@@ -120,6 +121,7 @@ func prepareMiniMaxCodeRequest(req pluginapi.ExecutorRequest, sender httpSender,
+ 		},
+ 		Model:      model,
+ 		Credential: credential,
++		selector:   selectorFromSender(sender),
+ 	}
+ 	return plan, nil
+ }
+@@ -173,9 +175,7 @@ var (
+ )
+ 
+ func miniMaxCodeOpenStream(req pluginapi.HTTPRequest, callbackID string) (hostStreamResponse, error) {
+-	var response hostStreamResponse
+-	err := hostRPC("host.http.do_stream", map[string]any{"host_callback_id": callbackID, "request": req}, &response)
+-	return response, err
++	return hostHTTPStreamOpen(callbackID, req, hostSelector{})
+ }
+ 
+ func readMiniMaxCodeWholeStream(id string) ([]byte, error) {
+@@ -326,7 +326,12 @@ func executeMiniMaxCodeStream(req pluginapi.ExecutorRequest, callbackID, streamI
+ 		return nil, err
+ 	}
+ 	release := miniMaxCodeAcquire(req.AuthID)
+-	response, err := mmOpenHTTPStream(plan.HTTP, callbackID)
++	var response hostStreamResponse
++	if !plan.selector.empty() {
++		response, err = hostHTTPStreamOpen(callbackID, plan.HTTP, plan.selector)
++	} else {
++		response, err = mmOpenHTTPStream(plan.HTTP, callbackID)
++	}
+ 	if err != nil {
+ 		release()
+ 		return nil, miniMaxCodeTransportFailure(err)
+@@ -506,6 +511,10 @@ func miniMaxCodeRetryAfter(headers http.Header, code, message string, quota bool
+ }
+ 
+ func miniMaxCodeTransportFailure(err error) error {
++	var detail *pluginabi.Error
++	if errors.As(err, &detail) && detail != nil {
++		return detail
++	}
+ 	text := strings.ToLower(err.Error())
+ 	switch {
+ 	case strings.Contains(text, "context canceled"),
+diff --git a/go/model_busy.go b/go/model_busy.go
+index a7e757e..06c5eb0 100644
+--- a/go/model_busy.go
++++ b/go/model_busy.go
+@@ -2,12 +2,16 @@ package main
+ 
+ import (
+ 	"encoding/json"
++	"errors"
++	"fmt"
+ 	"net/http"
+ 	"strings"
+ 	"sync"
+ 	"sync/atomic"
+ 	"time"
+ 
++	"github.com/leoTang1019/omc-free-tier/automation"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+ 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+ )
+ 
+@@ -94,13 +98,20 @@ func fetchModelBusyLevels(requested []string, fresh bool, sender httpSender, cal
+ 
+ 	creds, listErr := selfTestCredentials()
+ 	if listErr != nil {
++		var detail *pluginabi.Error
++		if errors.As(listErr, &detail) && detail != nil {
++			return nil, false, false, modelBusyDetailResponse(detail)
++		}
+ 		resp := managementJSON(http.StatusServiceUnavailable, map[string]any{"error": "读取凭证列表失败"})
+ 		return nil, false, false, &resp
+ 	}
+ 	spec, _ := siteFor(siteWorkBuddy)
+ 	type busyCandidate struct {
+-		cred    credential
+-		storage []byte
++		cred      credential
++		storage   []byte
++		origin    automation.CredentialOrigin
++		authID    string
++		authIndex string
+ 	}
+ 	var candidates []busyCandidate
+ 	for _, entry := range creds {
+@@ -109,13 +120,23 @@ func fetchModelBusyLevels(requested []string, fresh bool, sender httpSender, cal
+ 		}
+ 		loaded, loadErr := selfTestLoadCredential(entry)
+ 		if loadErr != nil {
++			var detail *pluginabi.Error
++			if errors.As(loadErr, &detail) && detail != nil {
++				return nil, false, false, modelBusyDetailResponse(detail)
++			}
+ 			continue
+ 		}
+ 		c, readErr := readCredential(loaded.Raw)
+ 		if readErr != nil || c.Site != siteWorkBuddy {
+ 			continue
+ 		}
+-		candidates = append(candidates, busyCandidate{cred: c, storage: loaded.Raw})
++		candidates = append(candidates, busyCandidate{
++			cred:      c,
++			storage:   loaded.Raw,
++			origin:    loaded.Origin,
++			authID:    loaded.AuthID,
++			authIndex: loaded.AuthIndex,
++		})
+ 	}
+ 	if len(candidates) == 0 {
+ 		resp := managementJSON(http.StatusServiceUnavailable, map[string]any{"error": "没有可用的中国版 WorkBuddy 凭证"})
+@@ -133,9 +154,25 @@ func fetchModelBusyLevels(requested []string, fresh bool, sender httpSender, cal
+ 		if s == nil {
+ 			route, routeErr := resolveProxyRoute(cand.storage, nil)
+ 			if routeErr != nil {
++				var detail *pluginabi.Error
++				if errors.As(routeErr, &detail) && detail != nil {
++					return nil, false, false, modelBusyDetailResponse(detail)
++				}
+ 				continue
+ 			}
+-			s = senderForProxy(cpaSender{callbackID: callbackID}, route)
++			if route.enabled && !route.host {
++				s = senderForProxy(cpaSender{callbackID: callbackID}, route)
++			} else {
++				// Only a host-loaded account may select the host-owned route.
++				trustedHost := cand.origin == automation.CredentialOriginHost &&
++					strings.TrimSpace(cand.authID) != "" && strings.TrimSpace(cand.authIndex) != ""
++				if !trustedHost {
++					detail := pluginabi.NewError(pluginabi.ErrorCodeRequestScoped,
++						"WorkBuddy model busy credential is missing trusted host selectors", http.StatusBadRequest)
++					return nil, false, false, modelBusyDetailResponse(detail)
++				}
++				s = cpaSender{callbackID: callbackID, authID: cand.authID, authIndex: cand.authIndex}
++			}
+ 		}
+ 		levels := map[string]string{}
+ 		failed, unsupported := false, false
+@@ -143,6 +180,10 @@ func fetchModelBusyLevels(requested []string, fresh bool, sender httpSender, cal
+ 			end := min(len(models), i+modelBusyBatchSize)
+ 			batchLevels, err := queryBusyBatch(s, spec, c, models[i:end])
+ 			if err != nil {
++				var detail *pluginabi.Error
++				if errors.As(err, &detail) && detail != nil {
++					return nil, false, false, modelBusyDetailResponse(detail)
++				}
+ 				if statusOf(err) == http.StatusNotFound {
+ 					unsupported = true
+ 					break
+@@ -176,6 +217,15 @@ func fetchModelBusyLevels(requested []string, fresh bool, sender httpSender, cal
+ 	return nil, false, false, &resp
+ }
+ 
++// modelBusyDetailResponse preserves a host refusal before another account can be tried.
++func modelBusyDetailResponse(detail *pluginabi.Error) *pluginapi.ManagementResponse {
++	resp := managementJSON(detail.HTTPStatus, map[string]any{"error": detail.Message, "code": detail.Code})
++	if detail.RetryAfterSeconds > 0 {
++		resp.Headers.Set("Retry-After", fmt.Sprint(detail.RetryAfterSeconds))
++	}
++	return &resp
++}
++
+ func queryBusyBatch(sender httpSender, spec siteSpec, c credential, models []string) (map[string]string, error) {
+ 	// Lightweight RPC header family captured from /v2/chat/busy: no chat heavy
+ 	// headers (no X-Conversation-*, stainless, baggage/b3) and no identity UA swap.
+diff --git a/go/model_busy_host_proxy_test.go b/go/model_busy_host_proxy_test.go
+new file mode 100644
+index 0000000..454085d
+--- /dev/null
++++ b/go/model_busy_host_proxy_test.go
+@@ -0,0 +1,170 @@
++package main
++
++import (
++	"encoding/json"
++	"errors"
++	"io"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
++)
++
++// Exercise the management handler and credential source together. Only host RPCs
++// and the local proxy transport are replaced; all account data is synthetic.
++func TestModelBusyHostProxy(t *testing.T) {
++	const reply = `{"code":0,"data":[{"model":"glm-5.3","busy_level":"busy"}]}`
++	for _, tc := range []struct {
++		name       string
++		disk       bool
++		noID       bool
++		staticOnly bool
++		denyAt     string
++		denial     *pluginabi.Error
++	}{
++		{name: "bound_host"},
++		{name: "proxy_unavailable", denyAt: "host.http.do", denial: pluginabi.NewError("proxy_unavailable", "bound proxy unavailable", 503)},
++		{name: "auth_disabled", denyAt: "host.http.do", denial: pluginabi.NewError("auth_disabled", "selected account disabled", 403)},
++		{name: "auth_access_denied", denyAt: "host.http.do", denial: pluginabi.NewError("auth_access_denied", "selected account denied", 403)},
++		{name: "invalid_proxy_metadata", denyAt: "host.http.do", denial: pluginabi.NewError("invalid_proxy_metadata", "invalid proxy metadata", 400)},
++		{name: "list_denied", denyAt: "host.auth.list", denial: pluginabi.NewError("auth_access_denied", "account listing denied", 403)},
++		{name: "load_denied", denyAt: "host.auth.get", denial: pluginabi.NewError("auth_disabled", "account load denied", 403)},
++		{name: "missing_host_id", noID: true},
++		{name: "disk_binding", disk: true},
++		{name: "static_only", staticOnly: true},
++		{name: "disk_static_only", disk: true, staticOnly: true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			resetModelBusyCache()
++			t.Cleanup(resetModelBusyCache)
++			fields := map[string]any{"proxy_url": "http://static.proxy.test:8080"}
++			if !tc.staticOnly {
++				fields["proxy"] = "busy-node"
++			}
++			raw := wbCredJSON(t, siteWorkBuddy, "", time.Now().Add(time.Hour), fields)
++			if tc.disk {
++				dir := t.TempDir()
++				useTestAuthDir(t, dir)
++				if err := os.WriteFile(filepath.Join(dir, "busy.json"), raw, 0o600); err != nil {
++					t.Fatal(err)
++				}
++			}
++
++			oldAuth, oldHTTP := automationHostRPC, hostHTTPCall
++			t.Cleanup(func() { automationHostRPC, hostHTTPCall = oldAuth, oldHTTP })
++			automationHostRPC = func(method string, payload, result any) error {
++				switch method {
++				case "host.auth.list":
++					if tc.disk {
++						return errors.New("host unavailable")
++					}
++					if tc.denyAt == method {
++						return tc.denial
++					}
++					files := []pluginapi.HostAuthFileEntry{{Provider: siteWorkBuddy, ID: "busy-auth", AuthIndex: "busy-index"}}
++					if tc.noID {
++						files[0].ID = ""
++					}
++					// A second healthy credential must not hide a host refusal.
++					if tc.denial != nil || tc.noID {
++						files = append(files, pluginapi.HostAuthFileEntry{Provider: siteWorkBuddy, ID: "other-auth", AuthIndex: "other-index"})
++					}
++					result.(*struct {
++						Files []pluginapi.HostAuthFileEntry `json:"files"`
++					}).Files = files
++				case "host.auth.get":
++					index := payload.(map[string]any)["auth_index"].(string)
++					if tc.denyAt == method && index == "busy-index" {
++						return tc.denial
++					}
++					out := result.(*struct {
++						AuthIndex string          `json:"auth_index"`
++						Name      string          `json:"name"`
++						Path      string          `json:"path"`
++						JSON      json.RawMessage `json:"json"`
++					})
++					out.AuthIndex, out.JSON = index, raw
++				default:
++					t.Fatalf("unexpected auth RPC %s", method)
++				}
++				return nil
++			}
++
++			hostCalls, business, local := 0, 0, 0
++			hostHTTPCall = func(method string, payload, result any) error {
++				hostCalls++
++				p := payload.(map[string]any)
++				req := p["request"].(pluginapi.HTTPRequest)
++				if method != "host.http.do" || p["host_callback_id"] != "busy-callback" || p["auth_id"] != "busy-auth" || p["auth_index"] != "busy-index" {
++					t.Errorf("unexpected busy host route: method=%s callback=%v id=%v index=%v", method, p["host_callback_id"], p["auth_id"], p["auth_index"])
++				}
++				if req.Method != http.MethodPost || !strings.HasSuffix(req.URL, modelBusyPath) {
++					t.Error("unexpected busy HTTP request")
++				}
++				if tc.denyAt == method && hostCalls == 1 {
++					return tc.denial
++				}
++				business++
++				*result.(*pluginapi.HTTPResponse) = jsonReply(http.StatusOK, reply)
++				return nil
++			}
++			spy := useProxySpy(t, roundTripperFunc(func(req *http.Request) (*http.Response, error) {
++				local++
++				if req.Method != http.MethodPost || req.URL.Path != modelBusyPath {
++					t.Error("unexpected local busy request")
++				}
++				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(reply))}, nil
++			}))
++
++			resp, err := handleModelBusyManagement(pluginapi.ManagementRequest{
++				Method: http.MethodPost, Path: consoleBusyPath,
++				Body: []byte(`{"fresh":true,"models":["glm-5.3"]}`),
++			}, "busy-callback")
++			if err != nil {
++				t.Fatal(err)
++			}
++			var body struct {
++				Levels map[string]string `json:"levels"`
++				Code   string            `json:"code"`
++				Error  string            `json:"error"`
++			}
++			if err := json.Unmarshal(resp.Body, &body); err != nil {
++				t.Fatal(err)
++			}
++			wantHost, wantBusiness, wantLocal := 0, 0, 0
++			switch {
++			case tc.denial != nil:
++				if tc.denyAt == "host.http.do" {
++					wantHost = 1
++				}
++				if resp.StatusCode != tc.denial.HTTPStatus || body.Code != tc.denial.Code || body.Error != tc.denial.Message {
++					t.Errorf("busy refusal = %d/%q/%q, want %d/%q/%q", resp.StatusCode, body.Code, body.Error, tc.denial.HTTPStatus, tc.denial.Code, tc.denial.Message)
++				}
++			case !tc.staticOnly && (tc.disk || tc.noID):
++				if resp.StatusCode != http.StatusBadRequest || body.Code != pluginabi.ErrorCodeRequestScoped || body.Error == "" {
++					t.Errorf("untrusted binding = %d/%q/%q, want request-scoped 400", resp.StatusCode, body.Code, body.Error)
++				}
++			default:
++				if resp.StatusCode != http.StatusOK || body.Levels["glm-5.3"] != "busy" {
++					t.Errorf("busy response = %d, levels=%v", resp.StatusCode, body.Levels)
++				}
++				if tc.staticOnly {
++					wantLocal = 1
++				} else {
++					wantHost, wantBusiness = 1, 1
++				}
++			}
++			if hostCalls != wantHost || business != wantBusiness || local != wantLocal || spy.count() != wantLocal {
++				t.Errorf("host/business/local/transport = %d/%d/%d/%d, want %d/%d/%d/%d", hostCalls, business, local, spy.count(), wantHost, wantBusiness, wantLocal, wantLocal)
++			}
++			if spy.count() != 0 && (spy.routes[0].url == nil || spy.routes[0].url.Host != "static.proxy.test:8080") {
++				t.Error("local transport did not use the configured static proxy")
++			}
++		})
++	}
++}
+diff --git a/go/models.go b/go/models.go
+index 2df9bc5..2d95bc8 100644
+--- a/go/models.go
++++ b/go/models.go
+@@ -548,6 +548,10 @@ func modelsForAuth(req pluginapi.AuthModelRequest, sender httpSender) (pluginapi
+ 	}
+ 	route, routeErr := resolveProxyRoute(req.StorageJSON, req.Metadata)
+ 	if routeErr != nil {
++		var detail *pluginabi.Error
++		if errors.As(routeErr, &detail) && detail != nil {
++			return pluginapi.ModelResponse{}, detail
++		}
+ 		return pluginapi.ModelResponse{}, pluginabi.NewError(pluginabi.ErrorCodeRequestScoped,
+ 			"WorkBuddy proxy_url is invalid or uses an unsupported scheme (supported: http, https, socks5, socks5h, direct)", http.StatusBadRequest)
+ 	}
+diff --git a/go/modelscope_executor.go b/go/modelscope_executor.go
+index d3bd0ce..2c29d85 100644
+--- a/go/modelscope_executor.go
++++ b/go/modelscope_executor.go
+@@ -53,6 +53,7 @@ type modelScopeRequestPlan struct {
+ 	HTTP       pluginapi.HTTPRequest
+ 	Model      modelScopeModel
+ 	Credential modelScopeCredential
++	selector   hostSelector
+ }
+ 
+ func prepareModelScopeRequest(req pluginapi.ExecutorRequest, sender httpSender) (modelScopeRequestPlan, error) {
+@@ -99,6 +100,7 @@ func prepareModelScopeRequest(req pluginapi.ExecutorRequest, sender httpSender)
+ 	}
+ 	plan.Model = resolved
+ 	plan.Credential = c
++	plan.selector = selectorFromSender(sender)
+ 	return plan, nil
+ }
+ 
+@@ -202,9 +204,7 @@ var (
+ )
+ 
+ func modelScopeOpenStream(req pluginapi.HTTPRequest, callbackID string) (hostStreamResponse, error) {
+-	var response hostStreamResponse
+-	err := hostRPC("host.http.do_stream", map[string]any{"host_callback_id": callbackID, "request": req}, &response)
+-	return response, err
++	return hostHTTPStreamOpen(callbackID, req, hostSelector{})
+ }
+ 
+ func readModelScopeWholeStream(id string) ([]byte, error) {
+@@ -334,7 +334,12 @@ func executeModelScopeStream(req pluginapi.ExecutorRequest, callbackID, streamID
+ 		return nil, err
+ 	}
+ 	release := modelScopeAcquire(req.AuthID)
+-	response, err := msOpenHTTPStream(plan.HTTP, callbackID)
++	var response hostStreamResponse
++	if !plan.selector.empty() {
++		response, err = hostHTTPStreamOpen(callbackID, plan.HTTP, plan.selector)
++	} else {
++		response, err = msOpenHTTPStream(plan.HTTP, callbackID)
++	}
+ 	if err != nil {
+ 		release()
+ 		return nil, modelScopeTransportFailure(err)
+@@ -557,6 +562,10 @@ func modelScopeRetryAfter(headers http.Header, code, message string, now time.Ti
+ }
+ 
+ func modelScopeTransportFailure(err error) error {
++	var detail *pluginabi.Error
++	if errors.As(err, &detail) && detail != nil {
++		return detail
++	}
+ 	text := strings.ToLower(err.Error())
+ 	switch {
+ 	case strings.Contains(text, "context canceled"),
+diff --git a/go/opencode_go_host_proxy_test.go b/go/opencode_go_host_proxy_test.go
+new file mode 100644
+index 0000000..789d45c
+--- /dev/null
++++ b/go/opencode_go_host_proxy_test.go
+@@ -0,0 +1,363 @@
++package main
++
++import (
++	"encoding/json"
++	"errors"
++	"io"
++	"net/http"
++	"strings"
++	"sync"
++	"testing"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
++)
++
++type openCodeGoHostCall struct {
++	method  string
++	payload map[string]any
++}
++
++type openCodeGoHostMock struct {
++	mu      sync.Mutex
++	calls   []openCodeGoHostCall
++	handler func(method string, payload map[string]any, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error)
++}
++
++// installOpenCodeGoHostMock replaces the host HTTP RPC seam for one OAuth test.
++func installOpenCodeGoHostMock(t *testing.T, handler func(method string, payload map[string]any, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error)) *openCodeGoHostMock {
++	t.Helper()
++	mock := &openCodeGoHostMock{handler: handler}
++	old := hostHTTPCall
++	hostHTTPCall = func(method string, payload any, result any) error {
++		fields, _ := payload.(map[string]any)
++		var req pluginapi.HTTPRequest
++		if value, ok := fields["request"].(pluginapi.HTTPRequest); ok {
++			req = value
++		}
++		mock.mu.Lock()
++		mock.calls = append(mock.calls, openCodeGoHostCall{method: method, payload: fields})
++		mock.mu.Unlock()
++		if method != pluginabi.MethodHostHTTPDo {
++			return errors.New("unexpected host HTTP RPC method")
++		}
++		resp, err := mock.handler(method, fields, req)
++		if err != nil {
++			return err
++		}
++		if out, ok := result.(*pluginapi.HTTPResponse); ok {
++			*out = resp
++		}
++		return nil
++	}
++	t.Cleanup(func() { hostHTTPCall = old })
++	return mock
++}
++
++func (m *openCodeGoHostMock) recorded() []openCodeGoHostCall {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	return append([]openCodeGoHostCall(nil), m.calls...)
++}
++
++// installOpenCodeGoDefaultTransport traps the no-proxy dedicated OAuth client.
++func installOpenCodeGoDefaultTransport(t *testing.T, handler roundTripperFunc) *int {
++	t.Helper()
++	calls := 0
++	old := http.DefaultTransport
++	http.DefaultTransport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
++		calls++
++		return handler(req)
++	})
++	t.Cleanup(func() { http.DefaultTransport = old })
++	return &calls
++}
++
++func openCodeGoCredentialJSON(t *testing.T, extra map[string]any) []byte {
++	t.Helper()
++	credential := map[string]any{
++		"type":          "opencode-go",
++		"access_token":  "at-old",
++		"refresh_token": "rt-old",
++		"expires_at_ms": int64(4102444800000),
++	}
++	for key, value := range extra {
++		credential[key] = value
++	}
++	raw, err := json.Marshal(credential)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return raw
++}
++
++func openCodeGoRefreshEnvelope(t *testing.T, authID, callbackID string, storage []byte, metadata map[string]any) []byte {
++	t.Helper()
++	envelope, err := json.Marshal(rpcAuthRefresh{
++		AuthRefreshRequest: pluginapi.AuthRefreshRequest{
++			AuthID:      authID,
++			StorageJSON: storage,
++			Metadata:    metadata,
++		},
++		CallbackID: callbackID,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	return envelope
++}
++
++func TestOpenCodeGoOAuthRefreshUsesHostForProxyBindings(t *testing.T) {
++	cases := []struct {
++		name  string
++		extra map[string]any
++	}{
++		{name: "proxy-only", extra: map[string]any{"proxy": "node-1"}},
++		{name: "both", extra: map[string]any{"proxy": "node-1", "proxy_url": "http://static.proxy.test:8080"}},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			resetPluginState()
++			t.Cleanup(resetPluginState)
++			mock := installOpenCodeGoHostMock(t, func(string, map[string]any, pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++				return pluginapi.HTTPResponse{
++					StatusCode: http.StatusOK,
++					Headers:    http.Header{"Content-Type": {"application/json"}},
++					Body:       []byte(`{"access_token":"at-new","refresh_token":"rt-new","expires_in":3600}`),
++				}, nil
++			})
++			spy := useProxySpy(t, roundTripperFunc(func(*http.Request) (*http.Response, error) {
++				t.Error("local proxy transport used for a CPA proxy binding")
++				return nil, errors.New("unexpected local proxy request")
++			}))
++			defaultCalls := installOpenCodeGoDefaultTransport(t, func(*http.Request) (*http.Response, error) {
++				t.Error("default transport used for a CPA proxy binding")
++				return nil, errors.New("unexpected default transport request")
++			})
++			storage := openCodeGoCredentialJSON(t, tc.extra)
++			_, err := handleMethod("auth.refresh", openCodeGoRefreshEnvelope(t, "ocgo-"+tc.name, "cb-ocgo-refresh", storage, nil))
++			if err != nil {
++				t.Fatalf("auth.refresh error = %v", err)
++			}
++			calls := mock.recorded()
++			if len(calls) != 1 {
++				t.Fatalf("host calls = %d, want 1", len(calls))
++			}
++			if calls[0].method != pluginabi.MethodHostHTTPDo {
++				t.Fatalf("host method = %q, want %q", calls[0].method, pluginabi.MethodHostHTTPDo)
++			}
++			if calls[0].payload["host_callback_id"] != "cb-ocgo-refresh" {
++				t.Fatalf("callback id = %v, want exact refresh callback", calls[0].payload["host_callback_id"])
++			}
++			for _, key := range []string{"auth_id", "auth_index"} {
++				if _, ok := calls[0].payload[key]; ok {
++					t.Fatalf("foreground refresh payload carried %s: %#v", key, calls[0].payload)
++				}
++			}
++			req, ok := calls[0].payload["request"].(pluginapi.HTTPRequest)
++			if !ok || req.Method != http.MethodPost || !strings.HasSuffix(req.URL, "/auth/device/token") {
++				t.Fatalf("host refresh request = %#v", calls[0].payload["request"])
++			}
++			if spy.count() != 0 || *defaultCalls != 0 {
++				t.Fatalf("local calls: proxy=%d default=%d, want zero", spy.count(), *defaultCalls)
++			}
++		})
++	}
++}
++
++func TestOpenCodeGoOAuthRefreshInvalidProxyFailsClosed(t *testing.T) {
++	cases := []struct {
++		name     string
++		extra    map[string]any
++		metadata map[string]any
++	}{
++		{name: "storage-bool", extra: map[string]any{"proxy": false}},
++		{name: "metadata-number", metadata: map[string]any{"proxy": 42}},
++		{name: "metadata-binding-object", metadata: map[string]any{"proxy_binding": map[string]any{"node": "a"}}},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			resetPluginState()
++			t.Cleanup(resetPluginState)
++			mock := installOpenCodeGoHostMock(t, func(string, map[string]any, pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++				t.Error("host HTTP called despite invalid proxy metadata")
++				return pluginapi.HTTPResponse{}, errors.New("unexpected host request")
++			})
++			spy := useProxySpy(t, roundTripperFunc(func(*http.Request) (*http.Response, error) {
++				t.Error("local proxy transport used despite invalid proxy metadata")
++				return nil, errors.New("unexpected local proxy request")
++			}))
++			defaultCalls := installOpenCodeGoDefaultTransport(t, func(*http.Request) (*http.Response, error) {
++				t.Error("default transport used despite invalid proxy metadata")
++				return nil, errors.New("unexpected default transport request")
++			})
++			storage := openCodeGoCredentialJSON(t, tc.extra)
++			_, err := handleMethod("auth.refresh", openCodeGoRefreshEnvelope(t, "ocgo-invalid-"+tc.name, "cb-ocgo-invalid", storage, tc.metadata))
++			requireInvalidProxyMetadata(t, err)
++			if len(mock.recorded()) != 0 || spy.count() != 0 || *defaultCalls != 0 {
++				t.Fatalf("unexpected calls: host=%d proxy=%d default=%d", len(mock.recorded()), spy.count(), *defaultCalls)
++			}
++		})
++	}
++}
++
++func TestOpenCodeGoOAuthSenderKeepsStaticProxyError(t *testing.T) {
++	cases := []struct {
++		name      string
++		storage   string
++		hostProxy string
++	}{
++		{name: "storage-proxy-url", storage: `{"proxy_url":"ftp://proxy.example:8080"}`},
++		{name: "host-proxy", hostProxy: "ftp://proxy.example:8080"},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			mock := installOpenCodeGoHostMock(t, func(string, map[string]any, pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++				t.Error("host HTTP called for an invalid static proxy")
++				return pluginapi.HTTPResponse{}, errors.New("unexpected host request")
++			})
++			spy := useProxySpy(t, roundTripperFunc(func(*http.Request) (*http.Response, error) {
++				t.Error("local proxy used for an invalid static proxy")
++				return nil, errors.New("unexpected local proxy request")
++			}))
++			defaultCalls := installOpenCodeGoDefaultTransport(t, func(*http.Request) (*http.Response, error) {
++				t.Error("default transport used for an invalid static proxy")
++				return nil, errors.New("unexpected default transport request")
++			})
++			sender := openCodeGoOAuthSender{hostProxy: tc.hostProxy, callbackID: "cb-static", storage: []byte(tc.storage)}
++			_, err := sender.Do(pluginapi.HTTPRequest{Method: http.MethodPost, URL: "https://console.example.test/auth/device/token"})
++			if err == nil || err.Error() != "invalid OpenCode Go OAuth proxy configuration" {
++				t.Fatalf("error = %v, want the existing static proxy message", err)
++			}
++			var detail *pluginabi.Error
++			if errors.As(err, &detail) {
++				t.Fatalf("static proxy error = %T, want plain error", err)
++			}
++			if len(mock.recorded()) != 0 || spy.count() != 0 || *defaultCalls != 0 {
++				t.Fatalf("unexpected calls: host=%d proxy=%d default=%d", len(mock.recorded()), spy.count(), *defaultCalls)
++			}
++		})
++	}
++}
++
++func TestOpenCodeGoOAuthSenderKeepsDedicatedTransportWithoutBinding(t *testing.T) {
++	cases := []struct {
++		name        string
++		storage     string
++		hostProxy   string
++		callbackID  string
++		wantProxy   bool
++		wantDirect  bool
++		wantHost    string
++		wantDefault int
++	}{
++		{name: "no-proxy", storage: `{}`, wantDefault: 1},
++		{name: "static-proxy", storage: `{"proxy_url":"http://static.proxy.test:8080"}`, hostProxy: "http://global.example.test:8080", wantProxy: true, wantHost: "static.proxy.test:8080"},
++		{name: "direct", storage: `{"proxy_url":"direct"}`, callbackID: "cb-direct", wantProxy: true, wantDirect: true},
++		{name: "host-proxy-fallback", storage: `{}`, hostProxy: "http://global.example.test:8080", wantProxy: true, wantHost: "global.example.test:8080"},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			resetPluginState()
++			t.Cleanup(resetPluginState)
++			mock := installOpenCodeGoHostMock(t, func(string, map[string]any, pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++				t.Error("host HTTP used without a CPA proxy binding")
++				return pluginapi.HTTPResponse{}, errors.New("unexpected host request")
++			})
++			localCalls := 0
++			spy := useProxySpy(t, roundTripperFunc(func(*http.Request) (*http.Response, error) {
++				localCalls++
++				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`))}, nil
++			}))
++			defaultCalls := installOpenCodeGoDefaultTransport(t, func(*http.Request) (*http.Response, error) {
++				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`))}, nil
++			})
++			sender := openCodeGoOAuthSender{hostProxy: tc.hostProxy, callbackID: tc.callbackID, storage: []byte(tc.storage)}
++			resp, err := sender.Do(pluginapi.HTTPRequest{Method: http.MethodPost, URL: "https://console.example.test/auth/device/token"})
++			if err != nil || resp.StatusCode != http.StatusOK {
++				t.Fatalf("status = %d, error = %v", resp.StatusCode, err)
++			}
++			if len(mock.recorded()) != 0 {
++				t.Fatalf("host calls = %d, want zero", len(mock.recorded()))
++			}
++			if *defaultCalls != tc.wantDefault {
++				t.Fatalf("default transport calls = %d, want %d", *defaultCalls, tc.wantDefault)
++			}
++			if tc.wantProxy {
++				if spy.count() != 1 || localCalls != 1 {
++					t.Fatalf("proxy transport calls = %d (requests %d), want one", spy.count(), localCalls)
++				}
++				route := spy.routes[0]
++				if route.host || !route.enabled || route.direct != tc.wantDirect {
++					t.Fatalf("route = %+v, want dedicated proxy route", route)
++				}
++				if tc.wantHost != "" && (route.url == nil || route.url.Host != tc.wantHost) {
++					t.Fatalf("route host = %+v, want %q", route.url, tc.wantHost)
++				}
++			} else if spy.count() != 0 || localCalls != 0 {
++				t.Fatalf("unexpected proxy calls = %d (requests %d)", spy.count(), localCalls)
++			}
++		})
++	}
++}
++
++func TestOpenCodeGoOAuthRefreshHostErrorFidelity(t *testing.T) {
++	cases := []struct {
++		name       string
++		status     int
++		retryAfter int
++	}{
++		{name: "503-retry-after", status: http.StatusServiceUnavailable, retryAfter: 17},
++		{name: "403", status: http.StatusForbidden, retryAfter: 0},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			resetPluginState()
++			t.Cleanup(resetPluginState)
++			detail := &pluginabi.Error{
++				Code:              "proxy_unavailable",
++				Message:           "proxy is unavailable for the requested credential",
++				HTTPStatus:        tc.status,
++				RetryAfterSeconds: tc.retryAfter,
++				Retryable:         true,
++				CredentialScoped:  true,
++			}
++			mock := installOpenCodeGoHostMock(t, func(string, map[string]any, pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++				return pluginapi.HTTPResponse{}, detail
++			})
++			spy := useProxySpy(t, roundTripperFunc(func(*http.Request) (*http.Response, error) {
++				t.Error("local proxy used after a host proxy error")
++				return nil, errors.New("unexpected local proxy request")
++			}))
++			defaultCalls := installOpenCodeGoDefaultTransport(t, func(*http.Request) (*http.Response, error) {
++				t.Error("default transport used after a host proxy error")
++				return nil, errors.New("unexpected default transport request")
++			})
++			storage := openCodeGoCredentialJSON(t, map[string]any{
++				"proxy":     "node-1",
++				"proxy_url": "http://static.proxy.test:8080",
++			})
++			_, err := handleMethod("auth.refresh", openCodeGoRefreshEnvelope(t, "ocgo-host-error-"+tc.name, "cb-ocgo-host-error", storage, nil))
++			var got *pluginabi.Error
++			if !errors.As(err, &got) || got == nil {
++				t.Fatalf("error = %T %v, want *pluginabi.Error", err, err)
++			}
++			if got.Code != detail.Code || got.Message != detail.Message || got.HTTPStatus != detail.HTTPStatus ||
++				got.RetryAfterSeconds != detail.RetryAfterSeconds || got.Retryable != detail.Retryable || got.CredentialScoped != detail.CredentialScoped {
++				t.Fatalf("error detail = %+v, want %+v", got, detail)
++			}
++			calls := mock.recorded()
++			if len(calls) != 1 || calls[0].payload["host_callback_id"] != "cb-ocgo-host-error" {
++				t.Fatalf("host calls = %+v, want one exact callback", calls)
++			}
++			for _, key := range []string{"auth_id", "auth_index"} {
++				if _, ok := calls[0].payload[key]; ok {
++					t.Fatalf("foreground refresh payload carried %s: %#v", key, calls[0].payload)
++				}
++			}
++			if spy.count() != 0 || *defaultCalls != 0 {
++				t.Fatalf("local fallback calls: proxy=%d default=%d, want zero", spy.count(), *defaultCalls)
++			}
++		})
++	}
++}
+diff --git a/go/opencode_go_oauth.go b/go/opencode_go_oauth.go
+index 1d6fb9e..4960a03 100644
+--- a/go/opencode_go_oauth.go
++++ b/go/opencode_go_oauth.go
+@@ -7,20 +7,34 @@ import (
+ 	"net/http"
+ 	"time"
+ 
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+ 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+ )
+ 
+ // The CPA bridge strips auth headers across origins, but the device exchange
+ // puts credentials in the body. Use a client that never replays the request.
+ type openCodeGoOAuthSender struct {
+-	hostProxy string
+-	storage   []byte
+-	metadata  map[string]any
++	hostProxy  string
++	callbackID string
++	storage    []byte
++	metadata   map[string]any
+ }
+ 
+ func (s openCodeGoOAuthSender) Do(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+ 	route, err := resolveProxyRoute(s.storage, s.metadata)
+-	if err == nil && !route.enabled {
++	if err != nil {
++		var detail *pluginabi.Error
++		if errors.As(err, &detail) {
++			return pluginapi.HTTPResponse{}, detail
++		}
++		return pluginapi.HTTPResponse{}, errors.New("invalid OpenCode Go OAuth proxy configuration")
++	}
++	// A credential proxy binding stays on the host callback path with no
++	// credential selector so CPA applies its own proxy pool policy.
++	if route.host {
++		return cpaSender{callbackID: s.callbackID}.Do(req)
++	}
++	if !route.enabled {
+ 		route, err = parseProxyRoute(s.hostProxy)
+ 	}
+ 	if err != nil {
+diff --git a/go/proxy.go b/go/proxy.go
+index ab15bed..b426231 100644
+--- a/go/proxy.go
++++ b/go/proxy.go
+@@ -29,18 +29,70 @@ const (
+ // proxy policy for accounts without a per-credential proxy_url.
+ type proxyRoute struct {
+ 	enabled bool
+-	direct  bool
+-	url     *url.URL
+-	key     string
++	// host marks a CPA proxy binding owned exclusively by the host bridge.
++	host   bool
++	direct bool
++	url    *url.URL
++	key    string
+ }
+ 
+-// resolveProxyRoute gives mutable host metadata precedence over the persisted
+-// credential field, matching how CPA's other executors read proxy_url.
++// resolveProxyRoute resolves one credential's network route. A top-level
++// storage "proxy" binding or a metadata "proxy"/"proxy_binding" value takes
++// precedence over the legacy proxy_url: any non-empty binding stays on the
++// host HTTP bridge so CPA applies its own proxy pool policy, and proxy_url is
++// ignored. Explicit null or blank proxy values keep CPA's clear semantics and
++// fall back to proxy_url. Non-string, non-null proxy metadata fails closed
++// with the shared invalid_proxy_metadata error so a malformed field can never
++// turn into a direct connection.
+ func resolveProxyRoute(storageJSON []byte, metadata map[string]any) (proxyRoute, error) {
+ 	var stored struct {
+ 		ProxyURL string `json:"proxy_url"`
+ 	}
+ 	_ = json.Unmarshal(storageJSON, &stored)
++	binding := ""
++	if len(storageJSON) > 0 {
++		var top map[string]json.RawMessage
++		if json.Unmarshal(storageJSON, &top) == nil {
++			if raw, ok := top["proxy"]; ok {
++				value, invalid := parseStoredProxyBinding(raw)
++				if invalid {
++					return proxyRoute{}, invalidProxyMetadataError()
++				}
++				binding = value
++			}
++		}
++	}
++	metaBinding := ""
++	metaPresent := false
++	metaClear := false
++	for _, key := range []string{"proxy", "proxy_binding"} {
++		if metadata == nil {
++			continue
++		}
++		raw, ok := metadata[key]
++		if !ok {
++			continue
++		}
++		metaPresent = true
++		value, invalid := parseMetadataProxyBinding(raw)
++		if invalid {
++			return proxyRoute{}, invalidProxyMetadataError()
++		}
++		if value != "" {
++			metaBinding = value
++		} else if metaBinding == "" {
++			metaClear = true
++		}
++	}
++	if metaBinding != "" {
++		binding = metaBinding
++	} else if metaPresent && metaClear {
++		binding = ""
++	}
++	if binding != "" {
++		// The host bridge owns the bound route; proxy_url must not bypass it.
++		return proxyRoute{host: true}, nil
++	}
+ 	raw := strings.TrimSpace(stored.ProxyURL)
+ 	if metadata != nil {
+ 		if value, ok := metadata["proxy_url"]; ok {
+@@ -52,6 +104,38 @@ func resolveProxyRoute(storageJSON []byte, metadata map[string]any) (proxyRoute,
+ 	return parseProxyRoute(raw)
+ }
+ 
++// invalidProxyMetadataError is the shared 400 for malformed proxy fields.
++func invalidProxyMetadataError() error {
++	return pluginabi.NewError("invalid_proxy_metadata", "invalid proxy metadata", http.StatusBadRequest)
++}
++
++// parseStoredProxyBinding decodes a top-level storage proxy value, allowing
++// explicit null as clear and rejecting every other non-string JSON type.
++func parseStoredProxyBinding(raw json.RawMessage) (string, bool) {
++	trimmed := strings.TrimSpace(string(raw))
++	if trimmed == "" || trimmed == "null" {
++		return "", false
++	}
++	var text string
++	if json.Unmarshal(raw, &text) != nil {
++		return "", true
++	}
++	return strings.TrimSpace(text), false
++}
++
++// parseMetadataProxyBinding decodes an in-memory metadata proxy value; nil is
++// clear and non-string values are invalid.
++func parseMetadataProxyBinding(raw any) (string, bool) {
++	if raw == nil {
++		return "", false
++	}
++	text, ok := raw.(string)
++	if !ok {
++		return "", true
++	}
++	return strings.TrimSpace(text), false
++}
++
+ // parseProxyRoute accepts http, https, socks5, socks5h (scheme optional, HTTP
+ // implied) plus explicit direct/none. Invalid routes fail closed so a typo never
+ // silently sends a bound account from a datacenter IP. Errors never echo the raw
+diff --git a/go/proxy_egress_test.go b/go/proxy_egress_test.go
+index b84faa1..76cbebc 100644
+--- a/go/proxy_egress_test.go
++++ b/go/proxy_egress_test.go
+@@ -267,12 +267,12 @@ func TestAutomationUsesCredentialProxyForRefreshAndCheckin(t *testing.T) {
+ 	}
+ 	var saved [][]byte
+ 	env := &automation.Env{
+-		Credential: automation.Credential{Provider: credentialProvider, AuthID: "wb-proxy.json", Name: "wb-proxy.json", Type: credentialProvider, Raw: raw},
++		Credential: automation.Credential{Provider: credentialProvider, AuthID: "wb-proxy.json", Name: "wb-proxy.json", Type: credentialProvider, Origin: automation.CredentialOriginHost, Raw: raw},
+ 		Now:        time.Now(),
+ 		Location:   loc,
+ 		HTTP:       &http.Client{Transport: baseRT},
+ 		Reload: func(context.Context) (automation.Credential, error) {
+-			return automation.Credential{Provider: credentialProvider, AuthID: "wb-proxy.json", Raw: raw}, nil
++			return automation.Credential{Provider: credentialProvider, AuthID: "wb-proxy.json", Origin: automation.CredentialOriginHost, Raw: raw}, nil
+ 		},
+ 		Save: func(_ context.Context, updated []byte) error {
+ 			saved = append(saved, updated)
+diff --git a/go/proxy_route_callers_test.go b/go/proxy_route_callers_test.go
+new file mode 100644
+index 0000000..3b3d341
+--- /dev/null
++++ b/go/proxy_route_callers_test.go
+@@ -0,0 +1,198 @@
++package main
++
++import (
++	"encoding/json"
++	"errors"
++	"net/http"
++	"testing"
++	"time"
++
++	"github.com/leoTang1019/omc-free-tier/automation"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
++)
++
++// requireInvalidProxyMetadata asserts the shared malformed-proxy contract reaches
++// a caller unchanged: code, message and HTTP status all survive the route error.
++func requireInvalidProxyMetadata(t *testing.T, err error) {
++	t.Helper()
++	var detail *pluginabi.Error
++	if !errors.As(err, &detail) || detail == nil {
++		t.Fatalf("error = %T %v, want *pluginabi.Error", err, err)
++	}
++	if detail.Code != "invalid_proxy_metadata" || detail.HTTPStatus != http.StatusBadRequest || detail.Message != "invalid proxy metadata" {
++		t.Fatalf("error detail = %+v, want invalid_proxy_metadata 400 with shared message", detail)
++	}
++}
++
++// unexpectedSender must never be reached: proxy metadata failures fail closed
++// before any upstream request is built.
++func unexpectedSender(t *testing.T) *fakeSender {
++	t.Helper()
++	return &fakeSender{reply: func(pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++		t.Error("upstream request sent despite invalid proxy metadata")
++		return pluginapi.HTTPResponse{}, errors.New("unexpected upstream request")
++	}}
++}
++
++func TestModelsForAuthKeepsInvalidProxyMetadata(t *testing.T) {
++	resetPluginState()
++	t.Cleanup(resetPluginState)
++	sender := unexpectedSender(t)
++	_, err := modelsForAuth(pluginapi.AuthModelRequest{
++		StorageJSON: testCredential(siteWorkBuddy),
++		Metadata:    map[string]any{"proxy": 42},
++	}, sender)
++	requireInvalidProxyMetadata(t, err)
++	if sender.count() != 0 {
++		t.Fatalf("model listing sent %d upstream requests", sender.count())
++	}
++}
++
++func TestQuotaFetchKeepsInvalidProxyMetadata(t *testing.T) {
++	resetPluginState()
++	t.Cleanup(resetPluginState)
++	sender := unexpectedSender(t)
++	_, err := quotaFetch(pluginapi.QuotaFetchRequest{
++		StorageJSON: testCredential(siteWorkBuddy),
++		Metadata:    map[string]any{"proxy_binding": false},
++	}, sender)
++	requireInvalidProxyMetadata(t, err)
++	if sender.count() != 0 {
++		t.Fatalf("quota fetch sent %d upstream requests", sender.count())
++	}
++}
++
++func TestRefreshCredentialKeepsInvalidProxyMetadata(t *testing.T) {
++	resetPluginState()
++	t.Cleanup(resetPluginState)
++	sender := unexpectedSender(t)
++	_, err := refreshCredential(pluginapi.AuthRefreshRequest{
++		AuthID:      "workbuddy-invalid-proxy.json",
++		StorageJSON: testCredential(siteWorkBuddy),
++		Metadata:    map[string]any{"proxy": map[string]any{"node": "a"}},
++	}, sender)
++	requireInvalidProxyMetadata(t, err)
++	if sender.count() != 0 {
++		t.Fatalf("token refresh sent %d upstream requests", sender.count())
++	}
++}
++
++func TestModelBusyCandidateKeepsInvalidProxyMetadata(t *testing.T) {
++	resetPluginState()
++	t.Cleanup(resetPluginState)
++
++	storage := wbCredJSON(t, siteWorkBuddy, "", time.Now().Add(time.Hour), map[string]any{"proxy": 42})
++	selfTestSeams(t,
++		[]automation.Credential{
++			{Provider: siteWorkBuddy, AuthID: "bad-proxy.json", Label: "bad"},
++			{Provider: siteWorkBuddy, AuthID: "next.json", Label: "next"},
++		},
++		func(loaded automation.Credential) (automation.Credential, error) {
++			loaded.Raw = testCredential(siteWorkBuddy)
++			if loaded.AuthID == "bad-proxy.json" {
++				loaded.Raw = storage
++			}
++			return loaded, nil
++		},
++		nil,
++	)
++
++	hostCalls := 0
++	oldHostHTTPCall := hostHTTPCall
++	hostHTTPCall = func(string, any, any) error {
++		hostCalls++
++		return errors.New("unexpected host HTTP call")
++	}
++	t.Cleanup(func() { hostHTTPCall = oldHostHTTPCall })
++
++	resp, err := handleModelBusyManagement(pluginapi.ManagementRequest{
++		Method: http.MethodPost,
++		Path:   consoleBusyPath,
++		Body:   []byte(`{"models":["glm-5.3"],"fresh":true}`),
++	}, "cb-busy")
++	if err != nil {
++		t.Fatalf("management error = %v", err)
++	}
++	if resp.StatusCode != http.StatusBadRequest {
++		t.Fatalf("status = %d, want 400 (body %s)", resp.StatusCode, resp.Body)
++	}
++	var body struct {
++		Error string `json:"error"`
++		Code  string `json:"code"`
++	}
++	if err := json.Unmarshal(resp.Body, &body); err != nil {
++		t.Fatalf("error body = %s (%v)", resp.Body, err)
++	}
++	if body.Code != "invalid_proxy_metadata" || body.Error != "invalid proxy metadata" {
++		t.Fatalf("error body = %+v, want shared proxy metadata detail", body)
++	}
++	if hostCalls != 0 {
++		t.Fatalf("busy candidate sent %d host HTTP calls", hostCalls)
++	}
++}
++
++func TestDispatchRefreshKeepsInvalidProxyMetadata(t *testing.T) {
++	resetPluginState()
++	t.Cleanup(resetPluginState)
++
++	hostCalls := 0
++	oldHostHTTPCall := hostHTTPCall
++	hostHTTPCall = func(string, any, any) error {
++		hostCalls++
++		return errors.New("unexpected host HTTP call")
++	}
++	t.Cleanup(func() { hostHTTPCall = oldHostHTTPCall })
++
++	storage := wbCredJSON(t, siteWorkBuddy, "", time.Now().Add(time.Hour), map[string]any{"proxy": false})
++	envelope, err := json.Marshal(rpcAuthRefresh{
++		AuthRefreshRequest: pluginapi.AuthRefreshRequest{AuthID: "dispatch-auth", StorageJSON: storage},
++		CallbackID:         "cb-refresh",
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, err = handleMethod("auth.refresh", envelope)
++	requireInvalidProxyMetadata(t, err)
++	if hostCalls != 0 {
++		t.Fatalf("auth.refresh RPC sent %d host HTTP calls", hostCalls)
++	}
++}
++
++func TestProxyRouteCallersKeepLegacyProxyURLFailure(t *testing.T) {
++	for _, tc := range []struct {
++		name string
++		call func([]byte, httpSender) error
++	}{
++		{name: "models", call: func(raw []byte, sender httpSender) error {
++			_, err := modelsForAuth(pluginapi.AuthModelRequest{StorageJSON: raw}, sender)
++			return err
++		}},
++		{name: "quota", call: func(raw []byte, sender httpSender) error {
++			_, err := quotaFetch(pluginapi.QuotaFetchRequest{StorageJSON: raw}, sender)
++			return err
++		}},
++		{name: "refresh", call: func(raw []byte, sender httpSender) error {
++			_, err := refreshCredential(pluginapi.AuthRefreshRequest{StorageJSON: raw}, sender)
++			return err
++		}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			resetPluginState()
++			t.Cleanup(resetPluginState)
++			storage := wbCredJSON(t, siteWorkBuddy, "", time.Now().Add(time.Hour), map[string]any{"proxy_url": "ftp://proxy.example:8080"})
++			sender := unexpectedSender(t)
++			err := tc.call(storage, sender)
++			var detail *pluginabi.Error
++			if !errors.As(err, &detail) || detail == nil {
++				t.Fatalf("error = %T %v, want *pluginabi.Error", err, err)
++			}
++			if detail.Code != pluginabi.ErrorCodeRequestScoped || detail.HTTPStatus != http.StatusBadRequest || detail.Message != "WorkBuddy proxy_url is invalid or uses an unsupported scheme (supported: http, https, socks5, socks5h, direct)" {
++				t.Fatalf("legacy proxy_url error changed: %+v", detail)
++			}
++			if sender.count() != 0 {
++				t.Fatalf("invalid proxy_url sent %d upstream requests", sender.count())
++			}
++		})
++	}
++}
+diff --git a/go/quota.go b/go/quota.go
+index d7663c9..9fa2966 100644
+--- a/go/quota.go
++++ b/go/quota.go
+@@ -129,6 +129,10 @@ func quotaFetch(req pluginapi.QuotaFetchRequest, sender httpSender) (pluginapi.Q
+ 	}
+ 	route, routeErr := resolveProxyRoute(req.StorageJSON, req.Metadata)
+ 	if routeErr != nil {
++		var detail *pluginabi.Error
++		if errors.As(routeErr, &detail) && detail != nil {
++			return out, detail
++		}
+ 		return out, pluginabiError(pluginabi.ErrorCodeRequestScoped,
+ 			"WorkBuddy proxy_url is invalid or uses an unsupported scheme (supported: http, https, socks5, socks5h, direct)", http.StatusBadRequest)
+ 	}
+diff --git a/go/selftest_auth_index_test.go b/go/selftest_auth_index_test.go
+new file mode 100644
+index 0000000..1aeaff2
+--- /dev/null
++++ b/go/selftest_auth_index_test.go
+@@ -0,0 +1,164 @@
++package main
++
++import (
++	"encoding/json"
++	"errors"
++	"net/http"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
++)
++
++// TestConsoleSelfTestHostAuthIndex exercises the real credential list, load and
++// executor path. Only the host's auth and HTTP callback boundaries are mocked.
++func TestConsoleSelfTestHostAuthIndex(t *testing.T) {
++	const first, second = "idx-A", "idx-B"
++	for _, tc := range []struct {
++		name      string
++		index     string
++		wantGets  []string
++		wantIndex string
++		denial    *pluginabi.Error
++		disk      bool
++	}{
++		{name: "select_second", index: second, wantGets: []string{second}, wantIndex: second},
++		{name: "unknown", index: "idx-X"},
++		{name: "case_mismatch", index: "idx-b"},
++		{name: "id_is_not_index", index: "auth-B"},
++		{name: "proxy_unavailable", index: second, wantGets: []string{second}, wantIndex: second,
++			denial: &pluginabi.Error{Code: "proxy_unavailable", Message: "proxy unavailable", HTTPStatus: 503, RetryAfterSeconds: 17}},
++		{name: "access_denied", index: second, wantGets: []string{second}, wantIndex: second,
++			denial: &pluginabi.Error{Code: "auth_access_denied", Message: "credential access denied", HTTPStatus: 403}},
++		{name: "disk_cannot_claim_host_index", index: "idx-B.json", disk: true},
++		{name: "automatic_host_order", wantGets: []string{first, second}, wantIndex: first},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			resetPluginState()
++			dir := t.TempDir()
++			useTestAuthDir(t, dir)
++			oldAuth, oldHTTP := automationHostRPC, hostHTTPCall
++			t.Cleanup(func() { automationHostRPC, hostHTTPCall = oldAuth, oldHTTP })
++			entries := []pluginapi.HostAuthFileEntry{
++				{ID: "auth-A", AuthIndex: first, Provider: siteWorkBuddy, Name: "first.json", Label: "First"},
++				{ID: "auth-B", AuthIndex: second, Provider: siteWorkBuddy, Name: "second.json", Label: "Second"},
++			}
++			if tc.disk {
++				// Neither a matching filename nor untrusted fields inside a file
++				// can grant that file an identity in the host's runtime list.
++				raw := wbCredJSON(t, siteWorkBuddy, "", time.Now().Add(time.Hour), map[string]any{
++					"origin": "host", "auth_index": tc.index, "auth_id": "auth-B", "proxy": "node-B",
++				})
++				if err := os.WriteFile(filepath.Join(dir, tc.index), raw, 0o600); err != nil {
++					t.Fatal(err)
++				}
++			}
++			lists := 0
++			var gets []string
++			automationHostRPC = func(method string, payload, result any) error {
++				switch method {
++				case "host.auth.list":
++					lists++
++					if tc.disk {
++						return errors.New("host callback unavailable")
++					}
++					result.(*struct {
++						Files []pluginapi.HostAuthFileEntry `json:"files"`
++					}).Files = entries
++					return nil
++				case "host.auth.get":
++					index := payload.(map[string]any)["auth_index"].(string)
++					gets = append(gets, index)
++					for _, entry := range entries {
++						if entry.AuthIndex != index {
++							continue
++						}
++						out := result.(*struct {
++							AuthIndex string          `json:"auth_index"`
++							Name      string          `json:"name"`
++							Path      string          `json:"path"`
++							JSON      json.RawMessage `json:"json"`
++						})
++						out.AuthIndex, out.Name = index, entry.Name
++						out.JSON = wbCredJSON(t, siteWorkBuddy, "", time.Now().Add(time.Hour), map[string]any{
++							"proxy": "node-" + index, "uid": entry.ID,
++						})
++						return nil
++					}
++					return errors.New("unknown auth index")
++				default:
++					t.Errorf("unexpected auth callback %s", method)
++					return errors.New("unexpected auth callback")
++				}
++			}
++			var selected pluginapi.HostAuthFileEntry
++			for _, entry := range entries {
++				if entry.AuthIndex == tc.wantIndex {
++					selected = entry
++				}
++			}
++			httpCalls, business := 0, 0
++			hostHTTPCall = func(method string, payload, result any) error {
++				httpCalls++
++				fields := payload.(map[string]any)
++				if method != "host.http.do" || fields["host_callback_id"] != "cb-index" || fields["auth_id"] != selected.ID || fields["auth_index"] != selected.AuthIndex {
++					t.Errorf("unexpected %s callback=%v auth_id=%v auth_index=%v", method, fields["host_callback_id"], fields["auth_id"], fields["auth_index"])
++				}
++				req := fields["request"].(pluginapi.HTTPRequest)
++				if req.Headers.Get("X-User-Id") != selected.ID {
++					t.Error("loaded credential differs from the selected host identity")
++				}
++				switch {
++				case strings.HasSuffix(req.URL, modelsPath):
++					*result.(*pluginapi.HTTPResponse) = jsonReply(200, `{"code":0,"data":{"agents":[{"name":"cli","models":["glm-5.3"]}],"models":[{"id":"glm-5.3"}]}}`)
++					return nil
++				case strings.HasSuffix(req.URL, chatPath):
++					business++
++					if tc.denial != nil {
++						return tc.denial
++					}
++					*result.(*pluginapi.HTTPResponse) = jsonReply(200, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
++					return nil
++				default:
++					t.Error("unexpected host HTTP request")
++					return errors.New("unexpected HTTP request")
++				}
++			}
++			body, err := json.Marshal(selfTestRequest{Provider: siteWorkBuddy, Model: "glm-5.3", AuthIndex: tc.index})
++			if err != nil {
++				t.Fatal(err)
++			}
++			resp, err := handleConsoleSelfTest(pluginapi.ManagementRequest{Method: http.MethodPost, Path: selfTestModelsPath, Body: body}, "cb-index")
++			if err != nil || resp.StatusCode != http.StatusOK {
++				t.Fatalf("management response status=%d err=%v", resp.StatusCode, err)
++			}
++			out := selfTestBody(t, resp)
++			if lists != 1 || !slices.Equal(gets, tc.wantGets) {
++				t.Errorf("host lists=%d gets=%v, want 1/%v", lists, gets, tc.wantGets)
++			}
++			if tc.wantIndex == "" {
++				if out.OK || out.FailureKind != selfTestFailureNoCredential || out.Tried != 0 || httpCalls != 0 {
++					t.Fatalf("untrusted selection result=%+v HTTP calls=%d", out, httpCalls)
++				}
++				return
++			}
++			if out.AuthIndex != selected.AuthIndex || out.AuthLabel != selected.Label || out.Tried != 1 || business != 1 {
++				t.Fatalf("selection result=%+v business calls=%d, want index=%s and one attempt", out, business, selected.AuthIndex)
++			}
++			if tc.denial != nil {
++				if out.OK || out.Status != tc.denial.HTTPStatus || out.Error != tc.denial.Message || out.FailureKind == selfTestFailureModelUnavailable {
++					t.Fatalf("host denial changed: %+v", out)
++				}
++				return
++			}
++			if !out.OK || out.Reply != "OK" {
++				t.Fatalf("self-test result = %+v", out)
++			}
++		})
++	}
++}
+diff --git a/go/selftest_management.go b/go/selftest_management.go
+index 64379d4..a3b8e81 100644
+--- a/go/selftest_management.go
++++ b/go/selftest_management.go
+@@ -101,8 +101,29 @@ func loadSelfTestCredential(cred automation.Credential) (automation.Credential,
+ // runSelfTestExecutor mirrors the executor.execute dispatch in dispatch.go so a
+ // test exercises the exact code path real traffic uses.
+ func runSelfTestExecutor(req pluginapi.ExecutorRequest, callbackID string) (pluginapi.ExecutorResponse, error) {
++	provider := dispatchProviderKind(req.AuthProvider, req.StorageJSON)
++	// Validate proxy metadata before any discovery or business RPC. Zen and AI
++	// Studio keep their dedicated transports and do not enter this guard.
++	switch provider {
++	case credentialProvider, miniMaxCodeProvider, modelScopeProvider, senseNovaProvider, opencodego.Provider():
++		metadata := req.AuthMetadata
++		if metadata == nil {
++			metadata = req.Metadata
++		}
++		if _, err := resolveProxyRoute(req.StorageJSON, metadata); err != nil {
++			var detail *pluginabi.Error
++			if errors.As(err, &detail) && detail != nil && detail.Code == "invalid_proxy_metadata" {
++				return pluginapi.ExecutorResponse{}, detail
++			}
++			// Legacy static-route errors retain each executor's classification.
++		}
++	}
+ 	sender := cpaSender{callbackID: callbackID}
+-	switch dispatchProviderKind(req.AuthProvider, req.StorageJSON) {
++	if selector, ok := selfTestSelectorOf(req.Metadata); ok {
++		sender.authID = selector.authID
++		sender.authIndex = selector.authIndex
++	}
++	switch provider {
+ 	case opencodezen.Provider():
+ 		if err := openCodeZenDisabledModelError(req.Model); err != nil {
+ 			return pluginapi.ExecutorResponse{}, err
+@@ -202,20 +223,28 @@ type selfTestCandidate struct {
+ // returned with their storage JSON, skipping the other WorkBuddy site.
+ func selectSelfTestCandidates(provider, authIndex string) ([]selfTestCandidate, error) {
+ 	index := strings.TrimSpace(authIndex)
+-	if index != "" {
+-		loaded, err := selfTestLoadCredential(automation.Credential{AuthIndex: index})
+-		if err != nil {
+-			return nil, err
+-		}
+-		if len(loaded.Raw) == 0 {
+-			return nil, fmt.Errorf("credential %s not found", index)
+-		}
+-		return []selfTestCandidate{{cred: loaded, storage: loaded.Raw}}, nil
+-	}
+ 	candidates, err := selfTestCredentials()
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if index != "" {
++		// The requested index is only a lookup key. Keep the host's origin and
++		// exact identity for Load; disk entries cannot authorize a pinned test.
++		for _, cred := range candidates {
++			if cred.Origin != automation.CredentialOriginHost || cred.AuthIndex != index {
++				continue
++			}
++			loaded, loadErr := selfTestLoadCredential(cred)
++			if loadErr != nil {
++				return nil, loadErr
++			}
++			if len(loaded.Raw) == 0 {
++				break
++			}
++			return []selfTestCandidate{{cred: loaded, storage: loaded.Raw}}, nil
++		}
++		return nil, fmt.Errorf("credential %s not found", index)
++	}
+ 	out := make([]selfTestCandidate, 0, len(candidates))
+ 	seen := map[string]bool{}
+ 	for _, cred := range candidates {
+@@ -271,7 +300,10 @@ func runSelfTestAttempt(provider, model string, payload []byte, candidate selfTe
+ 		Payload:      payload,
+ 		StorageJSON:  candidate.storage,
+ 		Stream:       false,
+-		Metadata:     map[string]any{"omc_self_test": true},
++		Metadata: map[string]any{
++			"omc_self_test":             true,
++			selfTestSelectorMetadataKey: selfTestSelector{authID: cred.AuthID, authIndex: cred.AuthIndex},
++		},
+ 	}
+ 
+ 	started := time.Now()
+@@ -458,7 +490,7 @@ func selfTestFailureForError(err error) string {
+ 		return selfTestFailureAuth
+ 	case "upstream_timeout":
+ 		return selfTestFailureTimeout
+-	case "transport_error", pluginabi.ErrorCodeTransientTransport, pluginabi.ErrorCodeConnectionLifecycle, "client_closed":
++	case "transport_error", pluginabi.ErrorCodeTransientTransport, pluginabi.ErrorCodeConnectionLifecycle, "client_closed", "proxy_unavailable", "proxy_override_disabled":
+ 		return selfTestFailureNetwork
+ 	case "upstream_error", pluginabi.ErrorCodeStreamTruncated:
+ 		return selfTestFailureServer
+diff --git a/go/selftest_management_test.go b/go/selftest_management_test.go
+index 25500ec..64d2412 100644
+--- a/go/selftest_management_test.go
++++ b/go/selftest_management_test.go
+@@ -185,7 +185,10 @@ func TestSelfTestAuthIndexOverridesSelection(t *testing.T) {
+ 	resetPluginState()
+ 	storage := testCredential(siteWorkBuddy)
+ 	selfTestSeams(t,
+-		[]automation.Credential{{AuthIndex: "other", Provider: "workbuddy"}},
++		[]automation.Credential{
++			{AuthIndex: "other", Provider: "workbuddy", Origin: automation.CredentialOriginHost},
++			{AuthIndex: "chosen", AuthID: "chosen-id", Provider: "workbuddy", Origin: automation.CredentialOriginHost},
++		},
+ 		func(cred automation.Credential) (automation.Credential, error) {
+ 			if cred.AuthIndex != "chosen" {
+ 				return automation.Credential{}, nil
+@@ -449,8 +452,8 @@ func TestSelfTestExplicitAuthIndexDoesNotFallBack(t *testing.T) {
+ 	calls := 0
+ 	selfTestSeams(t,
+ 		[]automation.Credential{
+-			{AuthIndex: "pinned", AuthID: "pinned", Provider: "workbuddy"},
+-			{AuthIndex: "healthy", AuthID: "healthy", Provider: "workbuddy"},
++			{AuthIndex: "pinned", AuthID: "pinned", Provider: "workbuddy", Origin: automation.CredentialOriginHost},
++			{AuthIndex: "healthy", AuthID: "healthy", Provider: "workbuddy", Origin: automation.CredentialOriginHost},
+ 		},
+ 		func(cred automation.Credential) (automation.Credential, error) {
+ 			if cred.AuthIndex != "pinned" {
+diff --git a/go/sensenova_executor.go b/go/sensenova_executor.go
+index 4ba3d5e..a0d76e8 100644
+--- a/go/sensenova_executor.go
++++ b/go/sensenova_executor.go
+@@ -53,6 +53,7 @@ type senseNovaRequestPlan struct {
+ 	HTTP       pluginapi.HTTPRequest
+ 	Model      senseNovaModel
+ 	Credential senseNovaCredential
++	selector   hostSelector
+ }
+ 
+ func prepareSenseNovaRequest(req pluginapi.ExecutorRequest, sender httpSender) (senseNovaRequestPlan, error) {
+@@ -99,6 +100,7 @@ func prepareSenseNovaRequest(req pluginapi.ExecutorRequest, sender httpSender) (
+ 	}
+ 	plan.Model = resolved
+ 	plan.Credential = c
++	plan.selector = selectorFromSender(sender)
+ 	return plan, nil
+ }
+ 
+@@ -202,9 +204,7 @@ var (
+ )
+ 
+ func senseNovaOpenStream(req pluginapi.HTTPRequest, callbackID string) (hostStreamResponse, error) {
+-	var response hostStreamResponse
+-	err := hostRPC("host.http.do_stream", map[string]any{"host_callback_id": callbackID, "request": req}, &response)
+-	return response, err
++	return hostHTTPStreamOpen(callbackID, req, hostSelector{})
+ }
+ 
+ func readSenseNovaWholeStream(id string) ([]byte, error) {
+@@ -334,7 +334,12 @@ func executeSenseNovaStream(req pluginapi.ExecutorRequest, callbackID, streamID
+ 		return nil, err
+ 	}
+ 	release := senseNovaAcquire(req.AuthID)
+-	response, err := snOpenHTTPStream(plan.HTTP, callbackID)
++	var response hostStreamResponse
++	if !plan.selector.empty() {
++		response, err = hostHTTPStreamOpen(callbackID, plan.HTTP, plan.selector)
++	} else {
++		response, err = snOpenHTTPStream(plan.HTTP, callbackID)
++	}
+ 	if err != nil {
+ 		release()
+ 		return nil, senseNovaTransportFailure(err)
+@@ -579,6 +584,10 @@ func senseNovaRetryAfter(headers http.Header, code, message string, now time.Tim
+ }
+ 
+ func senseNovaTransportFailure(err error) error {
++	var detail *pluginabi.Error
++	if errors.As(err, &detail) && detail != nil {
++		return detail
++	}
+ 	text := strings.ToLower(err.Error())
+ 	switch {
+ 	case strings.Contains(text, "context canceled"),
+diff --git a/go/workbuddy_automation.go b/go/workbuddy_automation.go
+index 4eca119..b8b0ef7 100644
+--- a/go/workbuddy_automation.go
++++ b/go/workbuddy_automation.go
+@@ -11,6 +11,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/leoTang1019/omc-free-tier/automation"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+ 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+ )
+ 
+@@ -78,6 +79,9 @@ func (p *workbuddyAutomationProvider) Jobs() []automation.JobSpec {
+ }
+ 
+ func (p *workbuddyAutomationProvider) Run(ctx context.Context, job automation.JobSpec, env *automation.Env) (automation.Result, error) {
++	if err := automationCanceled(ctx); err != nil {
++		return automation.Result{}, err
++	}
+ 	c, err := readCredential(env.Credential.Raw)
+ 	if err != nil {
+ 		return automation.Result{}, errors.New("invalid WorkBuddy credential")
+@@ -103,43 +107,51 @@ func (p *workbuddyAutomationProvider) Run(ctx context.Context, job automation.Jo
+ 		}
+ 	}
+ 	sess := &wbAutomationSession{
+-		env:    env,
+-		spec:   spec,
+-		cred:   c,
+-		authID: env.Credential.AuthID,
+-		client: env.HTTP,
+-		raw:    append([]byte(nil), env.Credential.Raw...),
+-	}
+-	if sess.client == nil {
+-		sess.client = &http.Client{Timeout: 30 * time.Second}
+-	}
+-	route, routeErr := resolveProxyRoute(env.Credential.Raw, nil)
+-	if routeErr != nil {
+-		return automation.Result{}, routeErr
+-	}
+-	if route.enabled {
+-		client := *sess.client
+-		client.Transport = proxyTransportFor(route)
+-		sess.client = &client
+-	}
++		env:       env,
++		ctx:       ctx,
++		spec:      spec,
++		cred:      c,
++		authID:    env.Credential.AuthID,
++		authIndex: env.Credential.AuthIndex,
++		origin:    env.Credential.Origin,
++		raw:       append([]byte(nil), env.Credential.Raw...),
++	}
++	sender, senderErr := sess.resolveSender(ctx)
++	if senderErr != nil {
++		return automation.Result{}, senderErr
++	}
++	sess.sender = sender
+ 	if err := sess.prepare(ctx); err != nil {
+ 		return automation.Result{}, err
+ 	}
++	var (
++		res    automation.Result
++		runErr error
++	)
+ 	switch job.ID {
+ 	case wbJobCheckin:
+-		return sess.runCheckin(ctx)
++		res, runErr = sess.runCheckin(ctx)
+ 	case wbJobTasks:
+-		return sess.runTasks(ctx)
++		res, runErr = sess.runTasks(ctx)
+ 	case wbJobGrowth:
+-		return sess.runGrowth(ctx)
++		res, runErr = sess.runGrowth(ctx)
+ 	default:
+ 		return automation.Result{}, fmt.Errorf("unknown WorkBuddy automation job %q", job.ID)
+ 	}
++	// Host callback failures are fatal even when a job treats ordinary
++	// upstream failures as per-step warnings.
++	if err := automationCanceled(ctx); err != nil {
++		return automation.Result{}, err
++	}
++	if sess.fatalErr != nil {
++		return automation.Result{}, sess.fatalErr
++	}
++	return res, runErr
+ }
+ 
+-// directHTTPSender lets the existing renewToken() singleflight perform the
+-// actual token rotation over the plugin's own HTTP client while sharing the
+-// in-process flight with foreground host refreshes.
++// directHTTPSender lets explicit test credentials reuse the existing
++// renewToken() singleflight over an injected HTTP client. Production host and
++// disk credentials never use this sender.
+ type directHTTPSender struct {
+ 	ctx    context.Context
+ 	client *http.Client
+@@ -184,13 +196,121 @@ func (d *directHTTPSender) Do(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse
+ }
+ 
+ type wbAutomationSession struct {
++	ctx       context.Context
+ 	env       *automation.Env
+ 	spec      siteSpec
+ 	cred      credential
+ 	authID    string
+-	client    *http.Client
++	authIndex string
++	origin    automation.CredentialOrigin
++	sender    httpSender
+ 	raw       []byte
+ 	refreshed bool
++	hostErr   *pluginabi.Error
++	fatalErr  error
++}
++
++// resolveSender selects the only transport this credential may use. Host
++// credentials stay on the host HTTP bridge when CPA owns the proxy binding or
++// when no static proxy_url exists; only an explicit static proxy_url without a
++// CPA binding keeps the local proxy transport compatibility path. Disk
++// fallbacks and unknown origins fail closed instead of dialing directly.
++func (s *wbAutomationSession) resolveSender(ctx context.Context) (httpSender, error) {
++	if err := automationCanceled(ctx); err != nil {
++		return nil, err
++	}
++	route, err := resolveProxyRoute(s.raw, nil)
++	if err != nil {
++		var detail *pluginabi.Error
++		if errors.As(err, &detail) && detail != nil {
++			return nil, detail
++		}
++		return nil, pluginabi.NewError(pluginabi.ErrorCodeRequestScoped,
++			"WorkBuddy proxy_url is invalid or uses an unsupported scheme (supported: http, https, socks5, socks5h, direct)",
++			http.StatusBadRequest)
++	}
++	switch s.origin {
++	case automation.CredentialOriginTest:
++		if route.enabled {
++			return proxySender{route: route, ctx: ctx}, nil
++		}
++		if s.env == nil || s.env.HTTP == nil {
++			return nil, pluginabi.NewError(pluginabi.ErrorCodeRequestScoped,
++				"WorkBuddy automation test credential requires an explicit HTTP client", http.StatusBadRequest)
++		}
++		return &directHTTPSender{ctx: ctx, client: s.env.HTTP}, nil
++	case automation.CredentialOriginHost:
++		if route.enabled {
++			return proxySender{route: route, ctx: ctx}, nil
++		}
++		if strings.TrimSpace(s.authID) == "" || strings.TrimSpace(s.authIndex) == "" {
++			return nil, pluginabi.NewError(pluginabi.ErrorCodeRequestScoped,
++				"WorkBuddy automation credential is missing trusted host selectors", http.StatusBadRequest)
++		}
++		return cpaSender{callbackID: "", authID: s.authID, authIndex: s.authIndex}, nil
++	case automation.CredentialOriginDisk:
++		if route.enabled {
++			return proxySender{route: route, ctx: ctx}, nil
++		}
++		return nil, pluginabi.NewError(pluginabi.ErrorCodeRequestScoped,
++			"WorkBuddy disk fallback credential cannot be routed through the host proxy bridge", http.StatusBadRequest)
++	default:
++		return nil, pluginabi.NewError(pluginabi.ErrorCodeRequestScoped,
++			"WorkBuddy automation credential origin is unknown; refusing a direct request", http.StatusBadRequest)
++	}
++}
++
++// fail locks the first external-boundary failure for the whole job so later
++// warning-only steps cannot continue with an outdated sender or credential.
++func (s *wbAutomationSession) fail(err error) error {
++	if s.fatalErr == nil {
++		s.fatalErr = err
++		var detail *pluginabi.Error
++		if errors.As(err, &detail) && detail != nil {
++			s.hostErr = detail
++		}
++	}
++	return s.fatalErr
++}
++
++// automationCanceled snapshots the job error before any send or commit.
++func automationCanceled(ctx context.Context) error {
++	if ctx == nil {
++		return nil
++	}
++	return ctx.Err()
++}
++
++// Do shares the job context with renewToken and captures terminal transport
++// failures. A late response never overrides cancellation or permits a commit.
++func (s *wbAutomationSession) Do(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++	if err := automationCanceled(s.ctx); err != nil {
++		return pluginapi.HTTPResponse{}, s.fail(err)
++	}
++	if s.fatalErr != nil {
++		return pluginapi.HTTPResponse{}, s.fatalErr
++	}
++	var resp pluginapi.HTTPResponse
++	var err error
++	if sender, ok := s.sender.(cpaSender); ok {
++		resp, err = sender.DoContext(s.ctx, req)
++	} else {
++		resp, err = s.sender.Do(req)
++	}
++	if cancelErr := automationCanceled(s.ctx); cancelErr != nil {
++		return pluginapi.HTTPResponse{}, s.fail(cancelErr)
++	}
++	if err != nil {
++		var detail *pluginabi.Error
++		if errors.As(err, &detail) && detail != nil {
++			return resp, s.fail(detail)
++		}
++		var transport *transportError
++		if errors.As(err, &transport) {
++			return resp, s.fail(errors.New("WorkBuddy host HTTP callback failed"))
++		}
++	}
++	return resp, err
+ }
+ 
+ func (s *wbAutomationSession) needsRefresh(now time.Time) bool {
+@@ -214,26 +334,43 @@ func (s *wbAutomationSession) prepare(ctx context.Context) error {
+ // plugin-wide singleflight in renewToken(). The reload is what prevents a
+ // background refresh from replaying a refresh token the host already rotated.
+ func (s *wbAutomationSession) refreshToken(ctx context.Context, force bool) error {
++	if err := automationCanceled(ctx); err != nil {
++		return s.fail(err)
++	}
++	if s.fatalErr != nil {
++		return s.fatalErr
++	}
+ 	oldAccess := s.cred.Access
+ 	if s.env.Reload != nil {
+ 		fresh, err := s.env.Reload(ctx)
++		if cancelErr := automationCanceled(ctx); cancelErr != nil {
++			return s.fail(cancelErr)
++		}
+ 		if err != nil {
+-			return fmt.Errorf("reload WorkBuddy credential: %w", err)
++			return s.fail(fmt.Errorf("reload WorkBuddy credential: %w", err))
+ 		}
+-		if len(fresh.Raw) > 0 {
+-			reloaded, errParse := readCredential(fresh.Raw)
+-			if errParse != nil {
+-				return errors.New("invalid WorkBuddy credential")
+-			}
+-			if spec, ok := configuredSpec(reloaded.Site); ok {
+-				s.spec = spec
+-			}
+-			s.cred = reloaded
+-			s.raw = append([]byte(nil), fresh.Raw...)
+-			if fresh.AuthID != "" {
+-				s.authID = fresh.AuthID
+-			}
++		// Reload authority is replaced as a whole: an unknown origin or missing
++		// selectors must not keep the previous host assumptions alive.
++		s.origin = fresh.Origin
++		s.authID = fresh.AuthID
++		s.authIndex = fresh.AuthIndex
++		if len(fresh.Raw) == 0 {
++			return s.fail(errors.New("reload WorkBuddy credential: empty credential payload"))
++		}
++		reloaded, errParse := readCredential(fresh.Raw)
++		if errParse != nil {
++			return s.fail(errors.New("invalid WorkBuddy credential"))
++		}
++		if spec, ok := configuredSpec(reloaded.Site); ok {
++			s.spec = spec
+ 		}
++		s.cred = reloaded
++		s.raw = append([]byte(nil), fresh.Raw...)
++		sender, senderErr := s.resolveSender(ctx)
++		if senderErr != nil {
++			return s.fail(senderErr)
++		}
++		s.sender = sender
+ 	}
+ 	if s.refreshed {
+ 		return nil
+@@ -249,19 +386,28 @@ func (s *wbAutomationSession) refreshToken(ctx context.Context, force bool) erro
+ 	if !s.cred.refreshable(s.env.Now) {
+ 		return signInExpired(s.spec)
+ 	}
+-	renewed, err := renewToken(s.authID, &directHTTPSender{ctx: ctx, client: s.client}, s.spec, s.cred)
++	renewed, err := renewToken(s.authID, s, s.spec, s.cred)
+ 	if err != nil {
+-		return err
++		return s.fail(err)
++	}
++	if err := automationCanceled(ctx); err != nil {
++		return s.fail(err)
+ 	}
+ 	merged, err := mergeCredentialFile(s.raw, renewed)
+ 	if err != nil {
+-		return errors.New("could not encode refreshed WorkBuddy credential")
++		return s.fail(errors.New("could not encode refreshed WorkBuddy credential"))
++	}
++	if err := automationCanceled(ctx); err != nil {
++		return s.fail(err)
+ 	}
+ 	if s.env.Save != nil {
+ 		if err := s.env.Save(ctx, merged); err != nil {
+-			return fmt.Errorf("persist refreshed WorkBuddy credential: %w", err)
++			return s.fail(fmt.Errorf("persist refreshed WorkBuddy credential: %w", err))
+ 		}
+ 	}
++	if err := automationCanceled(ctx); err != nil {
++		return s.fail(err)
++	}
+ 	s.cred = renewed
+ 	s.raw = merged
+ 	s.refreshed = true
+@@ -346,6 +492,12 @@ func (s *wbAutomationSession) billingHeaders() http.Header {
+ 
+ func (s *wbAutomationSession) doOnce(ctx context.Context, method, target string, headers http.Header, body any) (wbCallResult, error) {
+ 	var out wbCallResult
++	if err := automationCanceled(ctx); err != nil {
++		return out, s.fail(err)
++	}
++	if s.fatalErr != nil {
++		return out, s.fatalErr
++	}
+ 	var payload []byte
+ 	if body != nil {
+ 		var err error
+@@ -354,36 +506,35 @@ func (s *wbAutomationSession) doOnce(ctx context.Context, method, target string,
+ 			return out, err
+ 		}
+ 	}
+-	var reader io.Reader
+-	if payload != nil {
+-		reader = strings.NewReader(string(payload))
+-	}
+-	req, err := http.NewRequestWithContext(ctx, method, target, reader)
+-	if err != nil {
+-		return out, errors.New("WorkBuddy request could not be prepared")
+-	}
++	reqHeaders := http.Header{}
+ 	for key, values := range headers {
+ 		for _, value := range values {
+-			req.Header.Add(key, value)
++			reqHeaders.Add(key, value)
+ 		}
+ 	}
+ 	if body == nil {
+-		req.Header.Del("Content-Type")
++		reqHeaders.Del("Content-Type")
++	}
++	resp, err := s.Do(pluginapi.HTTPRequest{Method: method, URL: target, Headers: reqHeaders, Body: payload})
++	if cancelErr := automationCanceled(ctx); cancelErr != nil {
++		return out, s.fail(cancelErr)
+ 	}
+-	resp, err := s.client.Do(req)
+ 	if err != nil {
+ 		if ctx.Err() != nil {
+ 			return out, ctx.Err()
+ 		}
++		var detail *pluginabi.Error
++		if errors.As(err, &detail) && detail != nil {
++			return out, detail
++		}
+ 		return out, errors.New("WorkBuddy request failed")
+ 	}
+-	defer resp.Body.Close()
+-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+-	if err != nil {
+-		return out, errors.New("WorkBuddy response could not be read")
++	raw := resp.Body
++	if len(raw) > 4<<20 {
++		raw = raw[:4<<20]
+ 	}
+ 	out.Status = resp.StatusCode
+-	out.Header = resp.Header.Clone()
++	out.Header = resp.Headers.Clone()
+ 	env, data := parseEnvelope(raw)
+ 	out.Env = env
+ 	out.Data = data
+diff --git a/go/workbuddy_automation_test.go b/go/workbuddy_automation_test.go
+index 76639b8..f106062 100644
+--- a/go/workbuddy_automation_test.go
++++ b/go/workbuddy_automation_test.go
+@@ -130,6 +130,7 @@ func runWBJob(t *testing.T, raw, reloadRaw []byte, jobID string, now time.Time,
+ 			Name:     "wb-a1.json",
+ 			Label:    "Ada",
+ 			Type:     credentialProvider,
++			Origin:   automation.CredentialOriginTest,
+ 			Raw:      append([]byte(nil), raw...),
+ 		},
+ 		Now:      now,
+@@ -142,6 +143,7 @@ func runWBJob(t *testing.T, raw, reloadRaw []byte, jobID string, now time.Time,
+ 				Name:     "wb-a1.json",
+ 				Label:    "Ada",
+ 				Type:     credentialProvider,
++				Origin:   automation.CredentialOriginTest,
+ 				Raw:      append([]byte(nil), current...),
+ 			}, nil
+ 		},
+diff --git a/go/workbuddy_cancel_test.go b/go/workbuddy_cancel_test.go
+new file mode 100644
+index 0000000..f5e988f
+--- /dev/null
++++ b/go/workbuddy_cancel_test.go
+@@ -0,0 +1,291 @@
++package main
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net/http"
++	"strings"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/leoTang1019/omc-free-tier/automation"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
++)
++
++// wbCancelEnv builds an isolated job with a real credential selector and no live transport.
++func wbCancelEnv(t *testing.T, renew bool, extra map[string]any) *automation.Env {
++	t.Helper()
++	clearRefreshReplayCache()
++	t.Cleanup(clearRefreshReplayCache)
++	now := time.Now()
++	expires := now.Add(time.Hour)
++	if renew {
++		expires = now.Add(-time.Hour)
++	}
++	raw := wbCredJSON(t, siteWorkBuddy, "www.codebuddy.cn", expires, extra)
++	return wbHostProxyEnv(t, raw, automation.CredentialOriginHost, "cancel-id", "cancel-index", now,
++		&http.Client{Transport: wbProxyTestTransport()}, nil)
++}
++
++// wbCancelRPC replaces only the HTTP callback boundary and checks the selector on every send.
++func wbCancelRPC(t *testing.T, callback func(string, string, pluginapi.HTTPRequest, any) error) {
++	t.Helper()
++	old := hostHTTPCall
++	t.Cleanup(func() { hostHTTPCall = old })
++	hostHTTPCall = func(method string, payload, out any) error {
++		p := payload.(map[string]any)
++		id, _ := p["operation_id"].(string)
++		req, _ := p["request"].(pluginapi.HTTPRequest)
++		if method == pluginabi.MethodHostHTTPDo && (p["auth_id"] != "cancel-id" || p["auth_index"] != "cancel-index" || p["host_callback_id"] != "") {
++			t.Error("background HTTP request lost its credential selector")
++		}
++		return callback(method, id, req, out)
++	}
++}
++
++// TestWorkBuddyCancelHostInFlight holds both RPCs at barriers. A late response must
++// not trigger a claim, renewal, or save, and the cancel callback must be joined.
++func TestWorkBuddyCancelHostInFlight(t *testing.T) {
++	for _, scenario := range []string{"claimable", "401", "error", "renew", "growth", "tasks"} {
++		t.Run(scenario, func(t *testing.T) {
++			synctest.Test(t, func(t *testing.T) {
++				ctx, cancel := context.WithCancel(context.Background())
++				defer cancel()
++				env := wbCancelEnv(t, scenario == "renew", map[string]any{"proxy": "binding"})
++				job := wbJobCheckin
++				if scenario == "growth" || scenario == "tasks" {
++					job = scenario
++				}
++				var opens, sends, cancels, saves int
++				env.Save = func(context.Context, []byte) error { saves++; return nil }
++				response, releaseCancel := make(chan struct{}), make(chan struct{})
++				cancelExited := false
++				wbCancelRPC(t, func(method, id string, req pluginapi.HTTPRequest, out any) error {
++					switch method {
++					case pluginabi.MethodHostHTTPOperationOpen:
++						opens++
++						return json.Unmarshal([]byte(`{"operation_id":"pending"}`), out)
++					case pluginabi.MethodHostHTTPCancel:
++						cancels++
++						if id != "pending" {
++							t.Errorf("cancel operation_id=%q", id)
++						}
++						<-releaseCancel
++						cancelExited = true
++						return nil
++					case pluginabi.MethodHostHTTPDo:
++						sends++
++						if id != "pending" {
++							t.Errorf("do operation_id=%q", id)
++						}
++						reply := wbMockPathReply(req.URL)
++						if sends == 1 {
++							if strings.Contains(req.URL, "token/refresh") != (scenario == "renew") {
++								t.Error("unexpected first endpoint")
++							}
++							<-response
++							switch scenario {
++							case "claimable":
++								reply = wbJSONReply(200, `{"code":0,"data":{"active":true,"today_checked_in":false}}`)
++							case "401":
++								reply = wbJSONReply(401, `{}`)
++							case "error":
++								return pluginabi.NewError("auth_access_denied", "access denied", 403)
++							}
++						}
++						*out.(*pluginapi.HTTPResponse) = reply
++						return nil
++					}
++					return errors.New("unexpected RPC")
++				})
++				result := make(chan error, 1)
++				go func() {
++					_, err := (&workbuddyAutomationProvider{}).Run(ctx, automation.JobSpec{ID: job}, env)
++					result <- err
++				}()
++				synctest.Wait()
++				cancel()
++				synctest.Wait()
++				if opens != 1 || sends != 1 || cancels != 1 {
++					t.Errorf("in flight: open=%d do=%d cancel=%d", opens, sends, cancels)
++				}
++				close(response)
++				synctest.Wait()
++				if len(result) != 0 {
++					t.Error("job returned before joining its cancel callback")
++				}
++				close(releaseCancel)
++				synctest.Wait()
++				select {
++				case err := <-result:
++					if !errors.Is(err, context.Canceled) || sends != 1 || saves != 0 || !cancelExited || cancels != 1 {
++						t.Errorf("late reply: error=%v sends=%d saves=%d cancelExited=%t cancels=%d", err, sends, saves, cancelExited, cancels)
++					}
++				default:
++					t.Fatal("job did not finish after both callbacks returned")
++				}
++			})
++		})
++	}
++}
++
++// TestWorkBuddyCancelStatic checks cancellation reaches the transport itself, not
++// just a guard between calls. A late successful reply cannot commit a refresh.
++func TestWorkBuddyCancelStatic(t *testing.T) {
++	for _, renew := range []bool{false, true} {
++		t.Run(fmt.Sprintf("renew=%t", renew), func(t *testing.T) {
++			ctx, cancel := context.WithCancel(context.Background())
++			defer cancel()
++			env := wbCancelEnv(t, renew, map[string]any{"proxy_url": "http://static.example.test:8080"})
++			var calls, saves int
++			env.Save = func(context.Context, []byte) error { saves++; return nil }
++			useProxySpy(t, roundTripperFunc(func(req *http.Request) (*http.Response, error) {
++				calls++
++				cancel()
++				if !errors.Is(req.Context().Err(), context.Canceled) {
++					t.Error("static transport lost job cancellation")
++				}
++				return wbProxyTestTransport().RoundTrip(req)
++			}))
++			_, err := (&workbuddyAutomationProvider{}).Run(ctx, automation.JobSpec{ID: wbJobCheckin}, env)
++			if !errors.Is(err, context.Canceled) || calls != 1 || saves != 0 {
++				t.Errorf("static cancellation: err=%v calls=%d saves=%d", err, calls, saves)
++			}
++		})
++	}
++}
++
++// TestWorkBuddyCancelOpenBoundary checks cancellation before open, while opening,
++// and on reload, plus strictly signaled legacy compatibility and fatal open errors.
++func TestWorkBuddyCancelOpenBoundary(t *testing.T) {
++	denied := pluginabi.NewError("auth_access_denied", "access denied", 403)
++	for _, tc := range []struct {
++		name                         string
++		openErr                      error
++		wantOpen, wantDo, wantCancel int
++	}{
++		{"pre-canceled", nil, 0, 0, 0},
++		{"reload-canceled", nil, 0, 0, 0},
++		{"cancel-open", nil, 1, 0, 1},
++		{"cancel-open-error", denied, 1, 0, 0},
++		{"empty-id", nil, 1, 0, 0},
++		{"denied", denied, 1, 0, 0},
++		{"unavailable", errors.New("host callback unavailable"), 1, 0, 0},
++		{"ambiguous", pluginabi.NewError("host_call_failed", "unknown method", 500), 1, 0, 0},
++		{"legacy", pluginabi.NewError("unknown_method", "unsupported operation", 404), 1, 1, 0},
++		{"legacy-late", pluginabi.NewError("method_not_found", "unsupported operation", 404), 1, 1, 0},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			ctx, cancel := context.WithCancel(context.Background())
++			defer cancel()
++			env := wbCancelEnv(t, tc.name == "reload-canceled", nil)
++			if tc.name == "pre-canceled" {
++				cancel()
++			}
++			env.Reload = func(context.Context) (automation.Credential, error) {
++				cancel()
++				return env.Credential, nil
++			}
++			var opens, sends, cancels int
++			wbCancelRPC(t, func(method, id string, req pluginapi.HTTPRequest, out any) error {
++				switch method {
++				case pluginabi.MethodHostHTTPOperationOpen:
++					opens++
++					if strings.HasPrefix(tc.name, "cancel-open") {
++						cancel()
++					}
++					if tc.openErr != nil || tc.name == "empty-id" {
++						return tc.openErr
++					}
++					return json.Unmarshal([]byte(`{"operation_id":"unused"}`), out)
++				case pluginabi.MethodHostHTTPCancel:
++					cancels++
++					if id != "unused" {
++						t.Errorf("wrong unclaimed operation %q", id)
++					}
++				case pluginabi.MethodHostHTTPDo:
++					sends++
++					if tc.name == "legacy-late" {
++						cancel()
++					}
++					if id != "" {
++						t.Error("legacy request unexpectedly has an operation")
++					}
++					*out.(*pluginapi.HTTPResponse) = wbMockPathReply(req.URL)
++				}
++				return nil
++			})
++			_, err := (&workbuddyAutomationProvider{}).Run(ctx, automation.JobSpec{ID: wbJobCheckin}, env)
++			if opens != tc.wantOpen || sends != tc.wantDo || cancels != tc.wantCancel {
++				t.Errorf("open=%d do=%d cancel=%d", opens, sends, cancels)
++			}
++			switch {
++			case ctx.Err() != nil && !errors.Is(err, ctx.Err()):
++				t.Errorf("cancellation lost: %v", err)
++			case tc.name == "legacy" && err != nil:
++				t.Errorf("explicit legacy compatibility failed: %v", err)
++			case tc.name != "legacy" && err == nil:
++				t.Error("failed operation was silently downgraded")
++			case tc.name == "denied" && !errors.Is(err, denied):
++				t.Error("typed operation refusal lost")
++			}
++		})
++	}
++}
++
++// TestWorkBuddyCancelAccountGate proves a canceled manual job releases the
++// per-account gate and a completed operation does not retain a cancel watcher.
++func TestWorkBuddyCancelAccountGate(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		env := wbCancelEnv(t, false, nil)
++		source := &testCredentialSource{creds: []automation.Credential{env.Credential}}
++		engine, err := automation.NewEngine(source, []automation.Provider{&workbuddyAutomationProvider{}}, automation.Options{
++			DefaultStateDir: t.TempDir(), HTTPClient: env.HTTP,
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++		ctx, cancel := context.WithCancel(context.Background())
++		defer cancel()
++		var opens, sends, cancels int
++		wbCancelRPC(t, func(method, id string, req pluginapi.HTTPRequest, out any) error {
++			switch method {
++			case pluginabi.MethodHostHTTPOperationOpen:
++				opens++
++				return json.Unmarshal(fmt.Appendf(nil, `{"operation_id":"gate-%d"}`, opens), out)
++			case pluginabi.MethodHostHTTPCancel:
++				cancels++
++				if id != "gate-1" {
++					t.Errorf("cancel leaked to completed operation %q", id)
++				}
++			case pluginabi.MethodHostHTTPDo:
++				sends++
++				if id != fmt.Sprintf("gate-%d", sends) {
++					t.Errorf("unexpected operation %q", id)
++				}
++				if sends == 1 {
++					cancel()
++				}
++				*out.(*pluginapi.HTTPResponse) = wbMockPathReply(req.URL)
++			}
++			return nil
++		})
++		filter := automation.RunFilter{Provider: credentialProvider, Job: wbJobCheckin}
++		first, err := engine.RunNow(ctx, filter)
++		if err != nil || len(first) != 1 || first[0].Status != automation.StatusFailed || first[0].Error != context.Canceled.Error() {
++			t.Errorf("first job did not report cancellation: %+v %v", first, err)
++		}
++		next, stop := context.WithTimeout(context.Background(), time.Second)
++		defer stop()
++		second, err := engine.RunNow(next, filter)
++		stop()
++		synctest.Wait()
++		if err != nil || len(second) != 1 || second[0].Status != automation.StatusSkipped || sends != 2 || opens != 2 || cancels != 1 {
++			t.Errorf("same-account retry: %+v err=%v open=%d do=%d cancel=%d", second, err, opens, sends, cancels)
++		}
++	})
++}
+diff --git a/go/workbuddy_host_proxy_test.go b/go/workbuddy_host_proxy_test.go
+new file mode 100644
+index 0000000..cb04019
+--- /dev/null
++++ b/go/workbuddy_host_proxy_test.go
+@@ -0,0 +1,979 @@
++package main
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/leoTang1019/omc-free-tier/automation"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
++)
++
++type wbHostCallRecord struct {
++	Method     string
++	AuthID     string
++	AuthIndex  string
++	HTTPMethod string
++	URL        string
++}
++
++type wbHostHTTPMock struct {
++	mu      sync.Mutex
++	calls   []wbHostCallRecord
++	handler func(wbHostCallRecord, pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error)
++}
++
++func installWBHostHTTPMock(t *testing.T, handler func(wbHostCallRecord, pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error)) *wbHostHTTPMock {
++	t.Helper()
++	mock := &wbHostHTTPMock{handler: handler}
++	old := hostHTTPCall
++	hostHTTPCall = func(method string, payload any, result any) error {
++		switch method {
++		case pluginabi.MethodHostHTTPOperationOpen:
++			return json.Unmarshal([]byte(`{"operation_id":"wb-test-operation"}`), result)
++		case pluginabi.MethodHostHTTPCancel:
++			return nil
++		}
++		if method != pluginabi.MethodHostHTTPDo {
++			return errors.New("unexpected host http method")
++		}
++		body, _ := payload.(map[string]any)
++		var req pluginapi.HTTPRequest
++		if value, ok := body["request"].(pluginapi.HTTPRequest); ok {
++			req = value
++		}
++		record := wbHostCallRecord{
++			Method:     method,
++			HTTPMethod: req.Method,
++			URL:        req.URL,
++		}
++		if value, ok := body["auth_id"].(string); ok {
++			record.AuthID = value
++		}
++		if value, ok := body["auth_index"].(string); ok {
++			record.AuthIndex = value
++		}
++		mock.mu.Lock()
++		mock.calls = append(mock.calls, record)
++		handlerFn := mock.handler
++		mock.mu.Unlock()
++		resp, err := handlerFn(record, req)
++		if err != nil {
++			return err
++		}
++		if out, ok := result.(*pluginapi.HTTPResponse); ok {
++			*out = resp
++		}
++		return nil
++	}
++	t.Cleanup(func() { hostHTTPCall = old })
++	return mock
++}
++
++func (m *wbHostHTTPMock) recorded() []wbHostCallRecord {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	return append([]wbHostCallRecord(nil), m.calls...)
++}
++
++func wbJSONReply(status int, body string) pluginapi.HTTPResponse {
++	return pluginapi.HTTPResponse{
++		StatusCode: status,
++		Headers:    http.Header{"Content-Type": {"application/json"}},
++		Body:       []byte(body),
++	}
++}
++
++func wbMockPathReply(path string) pluginapi.HTTPResponse {
++	switch {
++	case strings.Contains(path, "token/refresh"):
++		return wbJSONReply(200, `{"code":0,"data":{"accessToken":"at-new","refreshToken":"rt-new","expiresIn":3600}}`)
++	case strings.Contains(path, "checkin-activity-status"):
++		return wbJSONReply(200, `{"code":0,"data":{"active":true,"today_checked_in":true,"streak_days":2}}`)
++	default:
++		return wbJSONReply(200, `{"code":0,"data":{}}`)
++	}
++}
++
++func wbProxyTestTransport() *wbTestTransport {
++	return &wbTestTransport{route: func(req wbRecordedRequest) (int, string) {
++		switch {
++		case strings.Contains(req.Path, "token/refresh"):
++			return 200, `{"code":0,"data":{"accessToken":"at-new","refreshToken":"rt-new","expiresIn":3600}}`
++		case strings.Contains(req.Path, "checkin-activity-status"):
++			return 200, `{"code":0,"data":{"active":true,"today_checked_in":true,"streak_days":2}}`
++		default:
++			return 200, `{"code":0,"data":{}}`
++		}
++	}}
++}
++
++func wbHostProxyEnv(t *testing.T, raw []byte, origin automation.CredentialOrigin, authID, authIndex string, now time.Time, client *http.Client, save *[][]byte) *automation.Env {
++	t.Helper()
++	loc, err := time.LoadLocation("Asia/Shanghai")
++	if err != nil {
++		t.Fatal(err)
++	}
++	cred := automation.Credential{
++		Provider:  credentialProvider,
++		AuthID:    authID,
++		AuthIndex: authIndex,
++		Name:      "wb-host.json",
++		Label:     "Ada",
++		Type:      credentialProvider,
++		Origin:    origin,
++		Raw:       append([]byte(nil), raw...),
++	}
++	env := &automation.Env{
++		Credential: cred,
++		Now:        now,
++		Location:   loc,
++		HTTP:       client,
++		Logf:       func(string, string, ...any) {},
++	}
++	if save != nil {
++		env.Reload = func(context.Context) (automation.Credential, error) {
++			return cred, nil
++		}
++		env.Save = func(_ context.Context, updated []byte) error {
++			*save = append(*save, append([]byte(nil), updated...))
++			return nil
++		}
++	}
++	return env
++}
++
++func TestWorkBuddyAutomationHostProxyMatrix(t *testing.T) {
++	now := time.Date(2026, 12, 16, 9, 0, 0, 0, time.FixedZone("CST", 8*3600))
++	cases := []struct {
++		name  string
++		extra map[string]any
++	}{
++		{name: "no-proxy"},
++		{name: "proxy-only", extra: map[string]any{"proxy": "node-1"}},
++		{name: "both", extra: map[string]any{"proxy": "node-1", "proxy_url": "http://static.proxy.test:8080"}},
++	}
++	for _, job := range []string{wbJobCheckin, wbJobTasks, wbJobGrowth} {
++		for _, tc := range cases {
++			t.Run(job+"/"+tc.name, func(t *testing.T) {
++				clearRefreshReplayCache()
++				raw := wbCredJSON(t, siteWorkBuddy, "www.codebuddy.cn", now.Add(24*time.Hour), tc.extra)
++				mock := installWBHostHTTPMock(t, func(record wbHostCallRecord, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++					return wbMockPathReply(req.URL), nil
++				})
++				localRT := wbProxyTestTransport()
++				spy := useProxySpy(t, localRT)
++				baseRT := wbProxyTestTransport()
++				env := wbHostProxyEnv(t, raw, automation.CredentialOriginHost, "auth-1", "idx-1", now, &http.Client{Transport: baseRT}, nil)
++				res, err := (&workbuddyAutomationProvider{}).Run(context.Background(), findWBJob(t, job), env)
++				if err != nil {
++					t.Fatalf("run error: %v", err)
++				}
++				if res.Status == automation.StatusFailed {
++					t.Fatalf("unexpected failed result: %+v", res)
++				}
++				calls := mock.recorded()
++				if len(calls) == 0 {
++					t.Fatal("host HTTP bridge was not used")
++				}
++				for _, call := range calls {
++					if call.AuthID != "auth-1" || call.AuthIndex != "idx-1" {
++						t.Fatalf("host selector = (%q,%q), want exact credential selectors", call.AuthID, call.AuthIndex)
++					}
++				}
++				if spy.count() != 0 || len(localRT.requests()) != 0 || len(baseRT.requests()) != 0 {
++					t.Fatalf("unexpected local requests: spy=%d proxy=%d base=%d", spy.count(), len(localRT.requests()), len(baseRT.requests()))
++				}
++			})
++		}
++	}
++}
++
++func TestWorkBuddyAutomationStaticProxyCompatibility(t *testing.T) {
++	now := time.Date(2026, 12, 16, 9, 0, 0, 0, time.FixedZone("CST", 8*3600))
++	raw := wbCredJSON(t, siteWorkBuddy, "www.codebuddy.cn", now.Add(24*time.Hour), map[string]any{
++		"proxy_url": "http://static.proxy.test:8080",
++	})
++	mock := installWBHostHTTPMock(t, func(wbHostCallRecord, pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++		t.Error("host HTTP used despite static-only proxy_url")
++		return wbJSONReply(500, `{}`), nil
++	})
++	localRT := wbProxyTestTransport()
++	spy := useProxySpy(t, localRT)
++	baseRT := wbProxyTestTransport()
++	env := wbHostProxyEnv(t, raw, automation.CredentialOriginHost, "auth-1", "idx-1", now, &http.Client{Transport: baseRT}, nil)
++	res, err := (&workbuddyAutomationProvider{}).Run(context.Background(), findWBJob(t, wbJobCheckin), env)
++	if err != nil || res.Status == automation.StatusFailed {
++		t.Fatalf("static proxy run = %+v, %v", res, err)
++	}
++	if len(mock.recorded()) != 0 || spy.count() != 1 || len(localRT.requests()) == 0 || len(baseRT.requests()) != 0 {
++		t.Fatalf("static proxy routing: host=%d spy=%d local=%d base=%d", len(mock.recorded()), spy.count(), len(localRT.requests()), len(baseRT.requests()))
++	}
++}
++
++func TestWorkBuddyAutomationRenewTokenProxyMatrix(t *testing.T) {
++	now := time.Date(2026, 12, 16, 9, 0, 0, 0, time.FixedZone("CST", 8*3600))
++	cases := []struct {
++		name  string
++		extra map[string]any
++	}{
++		{name: "no-proxy"},
++		{name: "proxy-only", extra: map[string]any{"proxy": "node-1"}},
++		{name: "both", extra: map[string]any{"proxy": "node-1", "proxy_url": "http://static.proxy.test:8080"}},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			clearRefreshReplayCache()
++			extra := map[string]any{}
++			for k, v := range tc.extra {
++				extra[k] = v
++			}
++			raw := wbCredJSON(t, siteWorkBuddy, "www.codebuddy.cn", now.Add(-time.Hour), extra)
++			mock := installWBHostHTTPMock(t, func(record wbHostCallRecord, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++				return wbMockPathReply(req.URL), nil
++			})
++			localRT := wbProxyTestTransport()
++			spy := useProxySpy(t, localRT)
++			baseRT := wbProxyTestTransport()
++			var saved [][]byte
++			env := wbHostProxyEnv(t, raw, automation.CredentialOriginHost, "auth-1", "idx-1", now, &http.Client{Transport: baseRT}, &saved)
++			res, err := (&workbuddyAutomationProvider{}).Run(context.Background(), findWBJob(t, wbJobCheckin), env)
++			if err != nil || res.Status == automation.StatusFailed {
++				t.Fatalf("renew run = %+v, %v", res, err)
++			}
++			calls := mock.recorded()
++			if len(calls) < 2 {
++				t.Fatalf("expected refresh and status host calls, got %+v", calls)
++			}
++			if !strings.Contains(calls[0].URL, "token/refresh") || calls[0].AuthID != "auth-1" || calls[0].AuthIndex != "idx-1" {
++				t.Fatalf("refresh host call = %+v", calls[0])
++			}
++			if spy.count() != 0 || len(localRT.requests()) != 0 || len(baseRT.requests()) != 0 {
++				t.Fatalf("unexpected local requests during renew: spy=%d local=%d base=%d", spy.count(), len(localRT.requests()), len(baseRT.requests()))
++			}
++			if len(saved) != 1 {
++				t.Fatalf("saved credentials = %d", len(saved))
++			}
++			var persisted map[string]any
++			if json.Unmarshal(saved[0], &persisted) != nil {
++				t.Fatalf("saved credential invalid: %s", saved[0])
++			}
++			if tc.extra["proxy"] != nil && persisted["proxy"] != tc.extra["proxy"] {
++				t.Fatalf("saved proxy = %v, want %v", persisted["proxy"], tc.extra["proxy"])
++			}
++			if tc.extra["proxy_url"] != nil && persisted["proxy_url"] != tc.extra["proxy_url"] {
++				t.Fatalf("saved proxy_url = %v, want %v", persisted["proxy_url"], tc.extra["proxy_url"])
++			}
++		})
++	}
++}
++
++func TestWorkBuddyAutomationInvalidProxyFailsClosed(t *testing.T) {
++	now := time.Date(2026, 12, 16, 9, 0, 0, 0, time.FixedZone("CST", 8*3600))
++	for _, job := range []string{wbJobCheckin, wbJobTasks, wbJobGrowth} {
++		for _, extra := range []map[string]any{
++			{"proxy_url": "ftp://user:secret@127.0.0.1:21"},
++			{"proxy": 42},
++		} {
++			t.Run(job, func(t *testing.T) {
++				raw := wbCredJSON(t, siteWorkBuddy, "www.codebuddy.cn", now.Add(24*time.Hour), extra)
++				mock := installWBHostHTTPMock(t, func(wbHostCallRecord, pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++					t.Error("host HTTP used for invalid proxy")
++					return wbJSONReply(500, `{}`), nil
++				})
++				localRT := wbProxyTestTransport()
++				spy := useProxySpy(t, localRT)
++				baseRT := wbProxyTestTransport()
++				env := wbHostProxyEnv(t, raw, automation.CredentialOriginHost, "auth-1", "idx-1", now, &http.Client{Transport: baseRT}, nil)
++				_, err := (&workbuddyAutomationProvider{}).Run(context.Background(), findWBJob(t, job), env)
++				var detail *pluginabi.Error
++				if !errors.As(err, &detail) || detail.HTTPStatus != http.StatusBadRequest {
++					t.Fatalf("invalid proxy error = %#v", err)
++				}
++				if len(mock.recorded()) != 0 || spy.count() != 0 || len(localRT.requests()) != 0 || len(baseRT.requests()) != 0 {
++					t.Fatalf("invalid proxy sent requests: host=%d spy=%d local=%d base=%d", len(mock.recorded()), spy.count(), len(localRT.requests()), len(baseRT.requests()))
++				}
++			})
++		}
++	}
++	// Invalid proxy on the renewToken path fails before any refresh request.
++	t.Run("renewToken", func(t *testing.T) {
++		clearRefreshReplayCache()
++		raw := wbCredJSON(t, siteWorkBuddy, "www.codebuddy.cn", now.Add(-time.Hour), map[string]any{"proxy": 42})
++		mock := installWBHostHTTPMock(t, func(wbHostCallRecord, pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++			t.Error("host HTTP used for invalid proxy")
++			return wbJSONReply(500, `{}`), nil
++		})
++		localRT := wbProxyTestTransport()
++		spy := useProxySpy(t, localRT)
++		env := wbHostProxyEnv(t, raw, automation.CredentialOriginHost, "auth-1", "idx-1", now, &http.Client{Transport: wbProxyTestTransport()}, &[][]byte{})
++		_, err := (&workbuddyAutomationProvider{}).Run(context.Background(), findWBJob(t, wbJobCheckin), env)
++		var detail *pluginabi.Error
++		if !errors.As(err, &detail) || detail.HTTPStatus != http.StatusBadRequest {
++			t.Fatalf("invalid proxy renew error = %#v", err)
++		}
++		if len(mock.recorded()) != 0 || spy.count() != 0 || len(localRT.requests()) != 0 {
++			t.Fatalf("invalid proxy renew sent requests: host=%d spy=%d local=%d", len(mock.recorded()), spy.count(), len(localRT.requests()))
++		}
++	})
++}
++
++func TestWorkBuddyAutomationHostFailuresAreFatal(t *testing.T) {
++	now := time.Date(2026, 12, 16, 9, 0, 0, 0, time.FixedZone("CST", 8*3600))
++	failures := []struct {
++		name   string
++		status int
++		code   string
++		retry  int
++	}{
++		{name: "503-proxy-unavailable", status: http.StatusServiceUnavailable, code: "proxy_unavailable", retry: 9},
++		{name: "403-access-denied", status: http.StatusForbidden, code: "auth_access_denied"},
++	}
++	for _, job := range []string{wbJobCheckin, wbJobTasks, wbJobGrowth} {
++		for _, failure := range failures {
++			t.Run(job+"/"+failure.name, func(t *testing.T) {
++				raw := wbCredJSON(t, siteWorkBuddy, "www.codebuddy.cn", now.Add(24*time.Hour), map[string]any{"proxy": "node-1"})
++				hostErr := pluginabi.NewError(failure.code, "host credential routing failed", failure.status)
++				hostErr.RetryAfterSeconds = failure.retry
++				mock := installWBHostHTTPMock(t, func(wbHostCallRecord, pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++					return pluginapi.HTTPResponse{}, hostErr
++				})
++				localRT := wbProxyTestTransport()
++				spy := useProxySpy(t, localRT)
++				baseRT := wbProxyTestTransport()
++				env := wbHostProxyEnv(t, raw, automation.CredentialOriginHost, "auth-1", "idx-1", now, &http.Client{Transport: baseRT}, nil)
++				_, err := (&workbuddyAutomationProvider{}).Run(context.Background(), findWBJob(t, job), env)
++				var detail *pluginabi.Error
++				if !errors.As(err, &detail) {
++					t.Fatalf("host failure error type = %#v", err)
++				}
++				if detail.HTTPStatus != failure.status || detail.Code != failure.code || detail.RetryAfterSeconds != failure.retry {
++					t.Fatalf("host failure detail = %+v", detail)
++				}
++				var expired *expiredError
++				if errors.As(err, &expired) {
++					t.Fatalf("host failure mislabeled as expired: %v", err)
++				}
++				if len(mock.recorded()) != 1 {
++					t.Fatalf("host calls after fatal error = %d, want 1", len(mock.recorded()))
++				}
++				if spy.count() != 0 || len(localRT.requests()) != 0 || len(baseRT.requests()) != 0 {
++					t.Fatalf("host failure fell back locally: spy=%d local=%d base=%d", spy.count(), len(localRT.requests()), len(baseRT.requests()))
++				}
++			})
++		}
++	}
++	t.Run("renewToken/503", func(t *testing.T) {
++		clearRefreshReplayCache()
++		raw := wbCredJSON(t, siteWorkBuddy, "www.codebuddy.cn", now.Add(-time.Hour), map[string]any{"proxy": "node-1"})
++		hostErr := pluginabi.NewError("proxy_unavailable", "host credential routing failed", http.StatusServiceUnavailable)
++		hostErr.RetryAfterSeconds = 9
++		mock := installWBHostHTTPMock(t, func(wbHostCallRecord, pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++			return pluginapi.HTTPResponse{}, hostErr
++		})
++		localRT := wbProxyTestTransport()
++		spy := useProxySpy(t, localRT)
++		baseRT := wbProxyTestTransport()
++		env := wbHostProxyEnv(t, raw, automation.CredentialOriginHost, "auth-1", "idx-1", now, &http.Client{Transport: baseRT}, &[][]byte{})
++		_, err := (&workbuddyAutomationProvider{}).Run(context.Background(), findWBJob(t, wbJobCheckin), env)
++		var detail *pluginabi.Error
++		if !errors.As(err, &detail) || detail.HTTPStatus != http.StatusServiceUnavailable || detail.Code != "proxy_unavailable" || detail.RetryAfterSeconds != 9 {
++			t.Fatalf("renew host failure detail = %#v", err)
++		}
++		var expired *expiredError
++		if errors.As(err, &expired) {
++			t.Fatalf("renew host failure mislabeled as expired: %v", err)
++		}
++		if len(mock.recorded()) != 1 || spy.count() != 0 || len(localRT.requests()) != 0 || len(baseRT.requests()) != 0 {
++			t.Fatalf("renew host failure requests: host=%d spy=%d local=%d base=%d", len(mock.recorded()), spy.count(), len(localRT.requests()), len(baseRT.requests()))
++		}
++	})
++}
++
++func TestWorkBuddyAutomationOriginsFailClosed(t *testing.T) {
++	now := time.Date(2026, 12, 16, 9, 0, 0, 0, time.FixedZone("CST", 8*3600))
++	cases := []struct {
++		name       string
++		origin     automation.CredentialOrigin
++		authID     string
++		authIndex  string
++		extra      map[string]any
++		wantErr    bool
++		wantStatic bool
++	}{
++		{name: "disk-proxy", origin: automation.CredentialOriginDisk, authID: "wb-disk.json", extra: map[string]any{"proxy": "node-1"}, wantErr: true},
++		{name: "disk-no-proxy", origin: automation.CredentialOriginDisk, authID: "wb-disk.json", wantErr: true},
++		{name: "disk-static-proxy", origin: automation.CredentialOriginDisk, authID: "wb-disk.json", extra: map[string]any{"proxy_url": "http://static.proxy.test:8080"}, wantStatic: true},
++		{name: "unknown-origin", origin: automation.CredentialOriginUnknown, authID: "auth-1", authIndex: "idx-1", wantErr: true},
++		{name: "host-missing-index", origin: automation.CredentialOriginHost, authID: "auth-1", wantErr: true},
++		{name: "host-missing-id", origin: automation.CredentialOriginHost, authIndex: "idx-1", wantErr: true},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			raw := wbCredJSON(t, siteWorkBuddy, "www.codebuddy.cn", now.Add(24*time.Hour), tc.extra)
++			mock := installWBHostHTTPMock(t, func(wbHostCallRecord, pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++				t.Error("host HTTP used for fail-closed case")
++				return wbJSONReply(500, `{}`), nil
++			})
++			localRT := wbProxyTestTransport()
++			spy := useProxySpy(t, localRT)
++			baseRT := wbProxyTestTransport()
++			env := wbHostProxyEnv(t, raw, tc.origin, tc.authID, tc.authIndex, now, &http.Client{Transport: baseRT}, nil)
++			res, err := (&workbuddyAutomationProvider{}).Run(context.Background(), findWBJob(t, wbJobCheckin), env)
++			if tc.wantErr {
++				var detail *pluginabi.Error
++				if !errors.As(err, &detail) || detail.HTTPStatus != http.StatusBadRequest {
++					t.Fatalf("fail-closed error = %#v", err)
++				}
++				if len(mock.recorded()) != 0 || spy.count() != 0 || len(localRT.requests()) != 0 || len(baseRT.requests()) != 0 {
++					t.Fatalf("fail-closed sent requests: host=%d spy=%d local=%d base=%d", len(mock.recorded()), spy.count(), len(localRT.requests()), len(baseRT.requests()))
++				}
++				return
++			}
++			if err != nil || res.Status == automation.StatusFailed {
++				t.Fatalf("static disk run = %+v, %v", res, err)
++			}
++			if !tc.wantStatic || len(mock.recorded()) != 0 || spy.count() != 1 || len(localRT.requests()) == 0 || len(baseRT.requests()) != 0 {
++				t.Fatalf("static disk routing: host=%d spy=%d local=%d base=%d", len(mock.recorded()), spy.count(), len(localRT.requests()), len(baseRT.requests()))
++			}
++		})
++	}
++}
++
++func TestWorkBuddyAutomationBridgeOriginsAndProxyWriteback(t *testing.T) {
++	resetAutomationGlobals(t)
++	oldRPC := automationHostRPC
++	t.Cleanup(func() { automationHostRPC = oldRPC })
++	raw := wbCredJSON(t, siteWorkBuddy, "www.codebuddy.cn", time.Now().Add(time.Hour), map[string]any{
++		"proxy":     "node-1",
++		"proxy_url": "http://static.proxy.test:8080",
++	})
++	var savedReq pluginapi.HostAuthSaveRequest
++	automationHostRPC = func(method string, payload any, result any) error {
++		switch method {
++		case "host.log":
++			return nil
++		case "host.auth.list":
++			out := result.(*struct {
++				Files []pluginapi.HostAuthFileEntry `json:"files"`
++			})
++			out.Files = []pluginapi.HostAuthFileEntry{{
++				ID: "auth-1", AuthIndex: "idx-1", Name: "wb-host.json", Type: credentialProvider, Provider: credentialProvider,
++			}}
++			return nil
++		case "host.auth.get":
++			out := result.(*struct {
++				AuthIndex string          `json:"auth_index"`
++				Name      string          `json:"name"`
++				Path      string          `json:"path"`
++				JSON      json.RawMessage `json:"json"`
++			})
++			out.AuthIndex = "idx-1"
++			out.Name = "wb-host.json"
++			out.JSON = raw
++			return nil
++		case "host.auth.save":
++			savedReq = payload.(pluginapi.HostAuthSaveRequest)
++			out := result.(*pluginapi.HostAuthSaveResponse)
++			out.Name = savedReq.Name
++			out.Path = "/auth/" + savedReq.Name
++			return nil
++		default:
++			return errors.New("unexpected host rpc " + method)
++		}
++	}
++	creds, err := (hostCredentialSource{}).List(context.Background())
++	if err != nil || len(creds) != 1 {
++		t.Fatalf("host list = %+v, %v", creds, err)
++	}
++	if creds[0].Origin != automation.CredentialOriginHost || creds[0].AuthID != "auth-1" || creds[0].AuthIndex != "idx-1" {
++		t.Fatalf("host list credential = %+v", creds[0])
++	}
++	loaded, err := (hostCredentialSource{}).Load(context.Background(), creds[0])
++	if err != nil || loaded.Origin != automation.CredentialOriginHost || string(loaded.Raw) != string(raw) {
++		t.Fatalf("host load = %+v, %v", loaded, err)
++	}
++	if err := (hostCredentialSource{}).Save(context.Background(), loaded, raw); err != nil {
++		t.Fatal(err)
++	}
++	var savedFields map[string]any
++	if json.Unmarshal(savedReq.JSON, &savedFields) != nil || savedFields["proxy"] != "node-1" || savedFields["proxy_url"] != "http://static.proxy.test:8080" {
++		t.Fatalf("host.auth.save payload lost proxy: %s", savedReq.JSON)
++	}
++
++	// Disk fallback marks its origin and fails closed on save fallback errors
++	// without losing top-level proxy fields.
++	dir := t.TempDir()
++	setAuthDir(dir)
++	if err := os.WriteFile(filepath.Join(dir, "wb-disk.json"), raw, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	automationHostRPC = func(method string, payload any, result any) error {
++		return errors.New("host callback unavailable")
++	}
++	diskCreds, err := (hostCredentialSource{}).List(context.Background())
++	if err != nil || len(diskCreds) != 1 || diskCreds[0].Origin != automation.CredentialOriginDisk {
++		t.Fatalf("disk list = %+v, %v", diskCreds, err)
++	}
++	diskLoaded, err := (hostCredentialSource{}).Load(context.Background(), diskCreds[0])
++	if err != nil || diskLoaded.Origin != automation.CredentialOriginDisk || string(diskLoaded.Raw) != string(raw) {
++		t.Fatalf("disk load = %+v, %v", diskLoaded, err)
++	}
++	if err := (hostCredentialSource{}).Save(context.Background(), diskLoaded, raw); err != nil {
++		t.Fatal(err)
++	}
++	onDisk, err := os.ReadFile(filepath.Join(dir, "wb-disk.json"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if json.Unmarshal(onDisk, &savedFields) != nil || savedFields["proxy"] != "node-1" || savedFields["proxy_url"] != "http://static.proxy.test:8080" {
++		t.Fatalf("disk save lost proxy: %s", onDisk)
++	}
++	if info, err := os.Stat(filepath.Join(dir, "wb-disk.json")); err != nil || info.Mode().Perm() != 0o600 {
++		t.Fatalf("disk save mode = %v, %v", info, err)
++	}
++}
++
++// TestWorkBuddyAutomationEngineReloadAfter401 exercises real host discovery,
++// token reload, route replacement, and writeback through the scheduler.
++func TestWorkBuddyAutomationEngineReloadAfter401(t *testing.T) {
++	for _, change := range []string{"new-binding", "revoked", "invalid", "stable-host"} {
++		t.Run(change, func(t *testing.T) {
++			resetAutomationGlobals(t)
++			clearRefreshReplayCache()
++			setAuthDir(t.TempDir())
++			now := time.Now()
++			initial := map[string]any{"proxy_url": "direct"}
++			if change == "stable-host" {
++				initial["proxy"] = "binding"
++			}
++			original := wbCredJSON(t, siteWorkBuddy, "www.codebuddy.cn", now.Add(time.Hour), initial)
++			current := wbCredJSON(t, siteWorkBuddy, "www.codebuddy.cn", now.Add(time.Hour), map[string]any{"proxy": "binding", "proxy_url": "direct"})
++			if change == "invalid" {
++				current = wbCredJSON(t, siteWorkBuddy, "www.codebuddy.cn", now.Add(time.Hour), map[string]any{"proxy": true, "proxy_url": "direct"})
++			}
++			var gets, saves, directAfter401, hostAfter401, renewals int
++			var challenge, savedBinding bool
++			oldRPC := automationHostRPC
++			t.Cleanup(func() { automationHostRPC = oldRPC })
++			automationHostRPC = func(method string, payload any, out any) error {
++				switch method {
++				case "host.auth.list":
++					return json.Unmarshal([]byte(`{"files":[{"id":"auth-1","name":"wb-host.json","auth_index":"idx-1","type":"workbuddy","provider":"workbuddy"}]}`), out)
++				case "host.auth.get":
++					gets++
++					if payload.(map[string]any)["auth_index"] != "idx-1" {
++						t.Error("wrong load selector")
++					}
++					raw := original
++					if challenge {
++						if change == "revoked" {
++							return pluginabi.NewError("auth_access_denied", "access denied", http.StatusForbidden)
++						}
++						raw = current
++					}
++					return json.Unmarshal(mustJSON(t, map[string]any{"name": "wb-host.json", "auth_index": "idx-1", "json": json.RawMessage(raw)}), out)
++				case "host.auth.save":
++					saves++
++					req := payload.(pluginapi.HostAuthSaveRequest)
++					var doc map[string]any
++					if req.Name != "wb-host.json" || json.Unmarshal(req.JSON, &doc) != nil {
++						t.Error("invalid save")
++					}
++					savedBinding = doc["proxy"] == "binding" && doc["proxy_url"] == "direct"
++					return nil
++				case "host.log":
++					return nil
++				default:
++					return errors.New("unexpected auth RPC")
++				}
++			}
++			reply := func(path string, host bool) pluginapi.HTTPResponse {
++				if !challenge {
++					challenge = true
++					return wbJSONReply(http.StatusUnauthorized, `{}`)
++				}
++				if host {
++					hostAfter401++
++				} else {
++					directAfter401++
++				}
++				if strings.Contains(path, "token/refresh") {
++					renewals++
++				}
++				return wbMockPathReply(path)
++			}
++			static := &wbTestTransport{route: func(req wbRecordedRequest) (int, string) {
++				r := reply(req.Path, false)
++				return r.StatusCode, string(r.Body)
++			}}
++			useProxySpy(t, static)
++			base := wbProxyTestTransport()
++			installWBHostHTTPMock(t, func(call wbHostCallRecord, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++				if call.AuthID != "auth-1" || call.AuthIndex != "idx-1" {
++					t.Error("wrong HTTP selector")
++				}
++				return reply(req.URL, true), nil
++			})
++			engine, err := automation.NewEngine(hostCredentialSource{}, []automation.Provider{&workbuddyAutomationProvider{}}, automation.Options{
++				DefaultStateDir: t.TempDir(), HTTPClient: &http.Client{Transport: base}, Now: func() time.Time { return now },
++			})
++			if err != nil {
++				t.Fatal(err)
++			}
++			outcomes, err := engine.RunNow(context.Background(), automation.RunFilter{Provider: credentialProvider, Job: wbJobCheckin})
++			if err != nil || len(outcomes) != 1 {
++				t.Fatalf("run error=%v outcomes=%d", err, len(outcomes))
++			}
++			if gets != 2 || !challenge || directAfter401 != 0 || len(base.requests()) != 0 {
++				t.Fatalf("reload routing: gets=%d challenge=%v directAfter401=%d base=%d", gets, challenge, directAfter401, len(base.requests()))
++			}
++			if change == "revoked" || change == "invalid" {
++				if outcomes[0].Status != automation.StatusFailed || renewals != 0 || hostAfter401 != 0 || saves != 0 {
++					t.Fatalf("invalidated reload was not terminal: outcome=%+v renewals=%d host=%d saves=%d", outcomes[0], renewals, hostAfter401, saves)
++				}
++			} else if outcomes[0].Status == automation.StatusFailed || renewals != 1 || hostAfter401 < 2 || saves != 1 || !savedBinding {
++				t.Fatalf("new binding not used/preserved: outcome=%+v renewals=%d host=%d saves=%d binding=%v", outcomes[0], renewals, hostAfter401, saves, savedBinding)
++			}
++		})
++	}
++}
++
++// TestWorkBuddyAutomationReloadBoundaryIsFatal keeps warning-only growth steps
++// from continuing after credential authority, payload, or persistence fails.
++func TestWorkBuddyAutomationReloadBoundaryIsFatal(t *testing.T) {
++	for _, change := range []string{"unknown", "disk", "invalid", "parse", "empty", "denied", "save"} {
++		t.Run(change, func(t *testing.T) {
++			clearRefreshReplayCache()
++			now := time.Now()
++			raw := wbCredJSON(t, siteWorkBuddy, "www.codebuddy.cn", now.Add(time.Hour), map[string]any{"proxy": "binding"})
++			static, base := wbProxyTestTransport(), wbProxyTestTransport()
++			useProxySpy(t, static)
++			var saved [][]byte
++			env := wbHostProxyEnv(t, raw, automation.CredentialOriginHost, "auth-1", "idx-1", now, &http.Client{Transport: base}, &saved)
++			var reloads, saves, calls int
++			env.Reload = func(context.Context) (automation.Credential, error) {
++				reloads++
++				fresh := env.Credential
++				switch change {
++				case "unknown":
++					fresh = automation.Credential{Raw: wbCredJSON(t, siteWorkBuddy, "www.codebuddy.cn", now.Add(time.Hour), map[string]any{"proxy_url": "direct"})}
++				case "disk":
++					fresh.Origin = automation.CredentialOriginDisk
++				case "invalid":
++					fresh.Raw = wbCredJSON(t, siteWorkBuddy, "www.codebuddy.cn", now.Add(time.Hour), map[string]any{"proxy": true})
++				case "parse":
++					fresh.Raw = []byte(`{"site":"workbuddy"}`)
++				case "empty":
++					fresh.Raw = nil
++				case "denied":
++					return automation.Credential{}, pluginabi.NewError("auth_access_denied", "access denied", http.StatusForbidden)
++				}
++				return fresh, nil
++			}
++			env.Save = func(context.Context, []byte) error {
++				saves++
++				return errors.New("persistence unavailable")
++			}
++			installWBHostHTTPMock(t, func(call wbHostCallRecord, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++				if call.AuthID != "auth-1" || call.AuthIndex != "idx-1" {
++					t.Error("wrong HTTP selector")
++				}
++				calls++
++				if calls == 1 {
++					return wbJSONReply(http.StatusUnauthorized, `{}`), nil
++				}
++				return wbMockPathReply(req.URL), nil
++			})
++			_, err := (&workbuddyAutomationProvider{}).Run(context.Background(), findWBJob(t, wbJobGrowth), env)
++			wantCalls, wantSaves := 1, 0
++			if change == "save" {
++				wantCalls, wantSaves = 2, 1
++			}
++			if err == nil || reloads != 1 || calls != wantCalls || saves != wantSaves || len(static.requests())+len(base.requests())+len(saved) != 0 {
++				t.Fatalf("boundary was not terminal: reload=%d calls=%d saves=%d local=%d err=%T", reloads, calls, saves, len(static.requests())+len(base.requests()), err)
++			}
++		})
++	}
++}
++
++// TestWorkBuddyAutomationHostRPCFailuresAreFatal covers uncoded RPC failures
++// and credential denial during token renewal without an expired-token label.
++func TestWorkBuddyAutomationHostRPCFailuresAreFatal(t *testing.T) {
++	for _, job := range []string{wbJobCheckin, wbJobTasks, wbJobGrowth, "renew"} {
++		for _, kind := range []string{"rpc", "403", "503"} {
++			t.Run(job+"/"+kind, func(t *testing.T) {
++				clearRefreshReplayCache()
++				now := time.Now()
++				target, expires := job, now.Add(time.Hour)
++				if job == "renew" {
++					target, expires = wbJobCheckin, now.Add(-time.Hour)
++				}
++				raw := wbCredJSON(t, siteWorkBuddy, "www.codebuddy.cn", expires, map[string]any{"proxy": "binding", "proxy_url": "direct"})
++				static, base := wbProxyTestTransport(), wbProxyTestTransport()
++				useProxySpy(t, static)
++				var saved [][]byte
++				env := wbHostProxyEnv(t, raw, automation.CredentialOriginHost, "auth-1", "idx-1", now, &http.Client{Transport: base}, &saved)
++				var failure error = errors.New("synthetic RPC failure")
++				if kind == "403" {
++					failure = pluginabi.NewError("auth_access_denied", "access denied", http.StatusForbidden)
++				}
++				if kind == "503" {
++					failure = pluginabi.NewError("proxy_unavailable", "no node", http.StatusServiceUnavailable)
++				}
++				mock := installWBHostHTTPMock(t, func(call wbHostCallRecord, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++					if call.AuthID != "auth-1" || call.AuthIndex != "idx-1" || strings.Contains(req.URL, "token/refresh") != (job == "renew") {
++						t.Error("wrong selector/endpoint")
++					}
++					return pluginapi.HTTPResponse{}, failure
++				})
++				_, err := (&workbuddyAutomationProvider{}).Run(context.Background(), findWBJob(t, target), env)
++				var expired *expiredError
++				if err == nil || errors.As(err, &expired) || statusOf(err) == http.StatusUnauthorized || (kind != "rpc" && !errors.Is(err, failure)) || len(mock.recorded()) != 1 || len(static.requests())+len(base.requests())+len(saved) != 0 {
++					t.Fatalf("callback failure: err=%T host=%d local=%d saved=%d", err, len(mock.recorded()), len(static.requests())+len(base.requests()), len(saved))
++				}
++			})
++		}
++	}
++}
++
++// TestWorkBuddyAutomationDiskReloadReadsCurrentFile verifies that cached raw
++// data never masks disk edits, missing files, or an unknown credential origin.
++func TestWorkBuddyAutomationDiskReloadReadsCurrentFile(t *testing.T) {
++	resetAutomationGlobals(t)
++	dir := t.TempDir()
++	setAuthDir(dir)
++	old := []byte(`{"type":"workbuddy","access":"old"}`)
++	fresh := []byte(`{"type":"workbuddy","access":"new","proxy":"binding"}`)
++	if err := os.WriteFile(filepath.Join(dir, "wb-disk.json"), fresh, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	cred := automation.Credential{Origin: automation.CredentialOriginDisk, Name: "wb-disk.json", Raw: old}
++	loaded, err := (hostCredentialSource{}).Load(context.Background(), cred)
++	if err != nil || string(loaded.Raw) != string(fresh) || loaded.Origin != automation.CredentialOriginDisk {
++		t.Fatalf("disk reload = %+v, %v", loaded, err)
++	}
++	cred.Name = "missing.json"
++	if _, err := (hostCredentialSource{}).Load(context.Background(), cred); err == nil {
++		t.Fatal("missing file reused stale raw")
++	}
++	cred.Origin = automation.CredentialOriginUnknown
++	if _, err := (hostCredentialSource{}).Load(context.Background(), cred); err == nil {
++		t.Fatal("unknown origin reused stale raw")
++	}
++	cred.Origin = automation.CredentialOriginTest
++	if loaded, err := (hostCredentialSource{}).Load(context.Background(), cred); err != nil || string(loaded.Raw) != string(old) {
++		t.Fatalf("explicit test stub lost its raw payload: %v", err)
++	}
++}
++
++// TestWorkBuddyAutomationHostPolicyDenialNoDiskFallback checks that typed host
++// policy refusals stop List and Save without touching local disk state, while
++// ordinary offline RPC failures keep the static disk compatibility path.
++func TestWorkBuddyAutomationHostPolicyDenialNoDiskFallback(t *testing.T) {
++	resetAutomationGlobals(t)
++	now := time.Date(2026, 12, 16, 9, 0, 0, 0, time.FixedZone("CST", 8*3600))
++	for _, denial := range []*pluginabi.Error{
++		pluginabi.NewError("invalid_proxy_metadata", "invalid proxy metadata", http.StatusBadRequest),
++		pluginabi.NewError("auth_disabled", "credential is disabled", http.StatusForbidden),
++		pluginabi.NewError("auth_access_denied", "credential access denied", http.StatusForbidden),
++		pluginabi.NewError("proxy_unavailable", "proxy is unavailable", http.StatusServiceUnavailable),
++	} {
++		t.Run(denial.Code+"/"+strconv.Itoa(denial.HTTPStatus), func(t *testing.T) {
++			dir := t.TempDir()
++			setAuthDir(dir)
++			diskRaw := wbCredJSON(t, siteWorkBuddy, "www.codebuddy.cn", now.Add(time.Hour), map[string]any{"proxy_url": "direct"})
++			path := filepath.Join(dir, "wb-deny.json")
++			if err := os.WriteFile(path, diskRaw, 0o600); err != nil {
++				t.Fatal(err)
++			}
++			oldRPC := automationHostRPC
++			t.Cleanup(func() { automationHostRPC = oldRPC })
++			automationHostRPC = func(string, any, any) error { return denial }
++			if creds, err := (hostCredentialSource{}).List(context.Background()); err == nil || len(creds) != 0 {
++				t.Fatalf("list fell back after typed denial: creds=%+v err=%v", creds, err)
++			} else if detail, ok := hostAuthPolicyDenial(err); !ok || detail.HTTPStatus != denial.HTTPStatus || detail.Code != denial.Code {
++				t.Fatalf("list denial detail = %#v", err)
++			}
++			updated := wbCredJSON(t, siteWorkBuddy, "www.codebuddy.cn", now.Add(2*time.Hour), map[string]any{"proxy_url": "direct"})
++			cred := automation.Credential{Provider: credentialProvider, Name: "wb-deny.json", AuthID: "wb-deny.json", Origin: automation.CredentialOriginHost}
++			err := (hostCredentialSource{}).Save(context.Background(), cred, updated)
++			if detail, ok := hostAuthPolicyDenial(err); !ok || detail.HTTPStatus != denial.HTTPStatus || detail.Code != denial.Code {
++				t.Fatalf("save denial detail = %#v", err)
++			}
++			onDisk, errRead := os.ReadFile(path)
++			if errRead != nil || string(onDisk) != string(diskRaw) {
++				t.Fatalf("disk changed after typed save denial: err=%v changed=%v", errRead, string(onDisk) != string(diskRaw))
++			}
++		})
++	}
++	t.Run("ordinary-offline-static", func(t *testing.T) {
++		dir := t.TempDir()
++		setAuthDir(dir)
++		diskRaw := wbCredJSON(t, siteWorkBuddy, "www.codebuddy.cn", now.Add(time.Hour), map[string]any{"proxy_url": "http://static.proxy.test:8080"})
++		path := filepath.Join(dir, "wb-offline.json")
++		if err := os.WriteFile(path, diskRaw, 0o600); err != nil {
++			t.Fatal(err)
++		}
++		oldRPC := automationHostRPC
++		t.Cleanup(func() { automationHostRPC = oldRPC })
++		automationHostRPC = func(string, any, any) error { return errors.New("host callback unavailable") }
++		creds, err := (hostCredentialSource{}).List(context.Background())
++		if err != nil || len(creds) != 1 || creds[0].Origin != automation.CredentialOriginDisk {
++			t.Fatalf("ordinary offline list = %+v, %v", creds, err)
++		}
++		updated := wbCredJSON(t, siteWorkBuddy, "www.codebuddy.cn", now.Add(2*time.Hour), map[string]any{"proxy_url": "http://static.proxy.test:8080"})
++		if err := (hostCredentialSource{}).Save(context.Background(), creds[0], updated); err != nil {
++			t.Fatal(err)
++		}
++		onDisk, errRead := os.ReadFile(path)
++		if errRead != nil || string(onDisk) != string(updated) {
++			t.Fatalf("ordinary offline save = %v, %s", errRead, onDisk)
++		}
++	})
++}
++
++// TestWorkBuddyAutomationEngineSourceDenialTerminal exercises RunNow with a
++// local auth file present while the host explicitly denies list or save.
++func TestWorkBuddyAutomationEngineSourceDenialTerminal(t *testing.T) {
++	for _, scenario := range []string{"list-denied", "save-denied"} {
++		t.Run(scenario, func(t *testing.T) {
++			resetAutomationGlobals(t)
++			clearRefreshReplayCache()
++			dir := t.TempDir()
++			setAuthDir(dir)
++			now := time.Now()
++			expires := now.Add(time.Hour)
++			if scenario == "save-denied" {
++				expires = now.Add(-time.Hour)
++			}
++			hostRaw := wbCredJSON(t, siteWorkBuddy, "www.codebuddy.cn", expires, map[string]any{"proxy": "binding", "proxy_url": "direct"})
++			diskRaw := wbCredJSON(t, siteWorkBuddy, "www.codebuddy.cn", now.Add(time.Hour), map[string]any{"proxy_url": "direct"})
++			path := filepath.Join(dir, "review.json")
++			if err := os.WriteFile(path, diskRaw, 0o600); err != nil {
++				t.Fatal(err)
++			}
++			oldRPC := automationHostRPC
++			t.Cleanup(func() { automationHostRPC = oldRPC })
++			denied := pluginabi.NewError("auth_access_denied", "access denied", http.StatusForbidden)
++			var saves, afterDenial, hostCalls int
++			var rejected bool
++			automationHostRPC = func(method string, payload any, out any) error {
++				if rejected && method != "host.log" {
++					afterDenial++
++				}
++				switch method {
++				case "host.auth.list":
++					if scenario == "list-denied" {
++						rejected = true
++						return denied
++					}
++					return json.Unmarshal([]byte(`{"files":[{"id":"review-id","name":"review.json","auth_index":"review-index","type":"workbuddy","provider":"workbuddy"}]}`), out)
++				case "host.auth.get":
++					return json.Unmarshal(mustJSON(t, map[string]any{"name": "review.json", "auth_index": "review-index", "json": json.RawMessage(hostRaw)}), out)
++				case "host.auth.save":
++					saves++
++					if scenario == "save-denied" {
++						rejected = true
++						return denied
++					}
++					return nil
++				default:
++					return nil
++				}
++			}
++			static, base := wbProxyTestTransport(), wbProxyTestTransport()
++			useProxySpy(t, static)
++			installWBHostHTTPMock(t, func(call wbHostCallRecord, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++				hostCalls++
++				if rejected {
++					afterDenial++
++				}
++				if call.AuthID != "review-id" || call.AuthIndex != "review-index" {
++					t.Error("wrong HTTP selector")
++				}
++				return wbMockPathReply(req.URL), nil
++			})
++			engine, err := automation.NewEngine(hostCredentialSource{}, []automation.Provider{&workbuddyAutomationProvider{}}, automation.Options{
++				DefaultStateDir: t.TempDir(), HTTPClient: &http.Client{Transport: base}, Now: func() time.Time { return now },
++			})
++			if err != nil {
++				t.Fatal(err)
++			}
++			outcomes, err := engine.RunNow(context.Background(), automation.RunFilter{Provider: credentialProvider, Job: wbJobGrowth})
++			failed := err != nil || (len(outcomes) == 1 && outcomes[0].Status == automation.StatusFailed)
++			onDisk, errRead := os.ReadFile(path)
++			if errRead != nil || string(onDisk) != string(diskRaw) {
++				t.Fatalf("disk changed after denial: %v", errRead)
++			}
++			wantHostCalls, wantSaves := 0, 0
++			if scenario == "save-denied" {
++				wantHostCalls, wantSaves = 1, 1
++			}
++			if !failed || afterDenial != 0 || hostCalls != wantHostCalls || saves != wantSaves || len(static.requests())+len(base.requests()) != 0 {
++				t.Fatalf("denial not terminal: failed=%v after=%d host=%d saves=%d local=%d", failed, afterDenial, hostCalls, saves, len(static.requests())+len(base.requests()))
++			}
++		})
++	}
++}
++
++// TestWorkBuddyAutomationOfflineDiskStaticCompat keeps ordinary offline disk
++// fallback working for an explicit static proxy_url without host callbacks.
++func TestWorkBuddyAutomationOfflineDiskStaticCompat(t *testing.T) {
++	resetAutomationGlobals(t)
++	clearRefreshReplayCache()
++	dir := t.TempDir()
++	setAuthDir(dir)
++	now := time.Now()
++	diskRaw := wbCredJSON(t, siteWorkBuddy, "www.codebuddy.cn", now.Add(time.Hour), map[string]any{"proxy_url": "http://static.proxy.test:8080"})
++	if err := os.WriteFile(filepath.Join(dir, "offline.json"), diskRaw, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	oldRPC := automationHostRPC
++	t.Cleanup(func() { automationHostRPC = oldRPC })
++	automationHostRPC = func(string, any, any) error { return errors.New("host callback unavailable") }
++	hostMock := installWBHostHTTPMock(t, func(wbHostCallRecord, pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
++		t.Error("host HTTP used during offline disk fallback")
++		return wbJSONReply(500, `{}`), nil
++	})
++	localRT := wbProxyTestTransport()
++	spy := useProxySpy(t, localRT)
++	base := wbProxyTestTransport()
++	engine, err := automation.NewEngine(hostCredentialSource{}, []automation.Provider{&workbuddyAutomationProvider{}}, automation.Options{
++		DefaultStateDir: t.TempDir(), HTTPClient: &http.Client{Transport: base}, Now: func() time.Time { return now },
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	outcomes, err := engine.RunNow(context.Background(), automation.RunFilter{Provider: credentialProvider, Job: wbJobCheckin})
++	if err != nil || len(outcomes) != 1 || outcomes[0].Status == automation.StatusFailed {
++		t.Fatalf("offline static run = %+v, %v", outcomes, err)
++	}
++	if len(hostMock.recorded()) != 0 || spy.count() != 1 || len(localRT.requests()) == 0 || len(base.requests()) != 0 {
++		t.Fatalf("offline static routing: host=%d spy=%d local=%d base=%d", len(hostMock.recorded()), spy.count(), len(localRT.requests()), len(base.requests()))
++	}
++}
++
++func TestMergeCredentialFilePreservesTopLevelProxy(t *testing.T) {
++	original := []byte(`{"type":"workbuddy","site":"workbuddy","uid":"u-1","proxy":"node-1","proxy_url":"http://static.proxy.test:8080","note":"keep"}`)
++	merged, err := mergeCredentialFile(original, credential{Site: siteWorkBuddy, UID: "u-1", Access: "at-new", Refresh: "rt-new"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	var doc map[string]any
++	if err := json.Unmarshal(merged, &doc); err != nil {
++		t.Fatal(err)
++	}
++	if doc["proxy"] != "node-1" || doc["proxy_url"] != "http://static.proxy.test:8080" || doc["note"] != "keep" {
++		t.Fatalf("merge lost metadata: %s", merged)
++	}
++}

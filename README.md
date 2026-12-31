@@ -194,6 +194,7 @@ scripts/apply-patches.sh .runtime/upstream-test
 5. 校验已发布 Release 非草稿且资产数量完整。
 
 发布资产共 15 个：六个平台 zip（6）、对应 `.sha256`（6）、`omc-free-tier.omc.json` 与 `.sha256`（2）、`checksums.txt`（1）。
+当发布 tag 去掉 `v` 前缀后的版本与上游版本不同时，额外附带 CPA `github-release` 标准命名的六平台 zip 与 `.sha256`（合计 27 个资产），同时兼容 CPA `github-release` 与 Oh-My-CPA。
 
 ### 归档格式与产物矩阵
 

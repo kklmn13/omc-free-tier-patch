@@ -608,7 +608,7 @@ jobs:
           set -euo pipefail
           python3 .github/scripts/release_metadata.py --version "${VERSION}" --distribution "${GITHUB_WORKSPACE}/dist"
       - name: 校验产物文件集合并生成 checksums.txt
-        run: bash scripts/verify-release-assets.sh dist "${VERSION}" --write-checksums
+        run: bash scripts/verify-release-assets.sh dist "${VERSION}" --release-version "${RELEASE_TAG#v}" --write-checksums
       - name: 生成 Release 说明
         run: |
           set -euo pipefail
@@ -623,7 +623,7 @@ jobs:
           - 补丁仓库提交：\`${PATCH_COMMIT}\`
           - 发布 tag：\`${RELEASE_TAG}\`
 
-          产物由上游构建脚本在应用 \`patches/\` 后生成：六个平台（linux/darwin/windows × amd64/arm64）的 zip 与 .sha256、\`${PLUGIN_ID}.omc.json\` 与 .sha256，以及汇总 \`checksums.txt\`。
+          产物由上游构建脚本在应用 \`patches/\` 后生成：六个平台（linux/darwin/windows × amd64/arm64）的 zip 与 .sha256、\`${PLUGIN_ID}.omc.json\` 与 .sha256，以及汇总 \`checksums.txt\`。同时附带按 CPA \`github-release\` 标准命名的 \`${PLUGIN_ID}_${RELEASE_TAG#v}_<goos>_<goarch>.zip\` 及其 \`.sha256\`（与上游版本相同时不重复生成）。
 
           归档格式说明：上游 v0.19.0 的 \`package-release.py\` 仅支持生成 zip，\`release_metadata.py\` 也按 zip 名称与 .sha256 sidecar 校验，因此本发布提供六平台 zip，不额外生成 Linux/Darwin tar.gz。
           EOF
@@ -658,13 +658,41 @@ jobs:
         run: |
           set -euo pipefail
           assets_json="$(gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json isDraft,assets,url)"
-          ASSETS_JSON="${assets_json}" python3 - <<'PY'
+          ASSETS_JSON="${assets_json}" VERSION="${VERSION}" RELEASE_VERSION="${RELEASE_TAG#v}" python3 - <<'PY'
           import json
           import os
 
           data = json.loads(os.environ["ASSETS_JSON"])
           assert data["isDraft"] is False, "release is still draft"
           assets = data["assets"]
-          assert len(assets) == 15, f"unexpected asset count: {len(assets)}"
+          names = {asset["name"] for asset in assets}
+          plugin_id = "omc-free-tier"
+          version = os.environ["VERSION"]
+          release_version = os.environ["RELEASE_VERSION"]
+          platforms = [
+              ("linux", "amd64"),
+              ("linux", "arm64"),
+              ("darwin", "amd64"),
+              ("darwin", "arm64"),
+              ("windows", "amd64"),
+              ("windows", "arm64"),
+          ]
+          expected = {f"{plugin_id}.omc.json", f"{plugin_id}.omc.json.sha256", "checksums.txt"}
+          for goos, goarch in platforms:
+              name = f"{plugin_id}_{version}_{goos}_{goarch}.zip"
+              expected.add(name)
+              expected.add(f"{name}.sha256")
+          if release_version != version:
+              for goos, goarch in platforms:
+                  name = f"{plugin_id}_{release_version}_{goos}_{goarch}.zip"
+                  expected.add(name)
+                  expected.add(f"{name}.sha256")
+          assert len(assets) == len(expected), f"unexpected asset count: {len(assets)} (expect {len(expected)})"
+          missing = expected - names
+          assert not missing, f"missing assets: {sorted(missing)}"
+          assert "checksums.txt" in names, "missing checksums.txt"
+          for goos, goarch in platforms:
+              release_name = f"{plugin_id}_{release_version}_{goos}_{goarch}.zip"
+              assert release_name in names, f"missing release-version archive: {release_name}"
           print(f"已发布并校验：{data['url']}（{len(assets)} 个资产）")
           PY

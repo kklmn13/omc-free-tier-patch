@@ -79,6 +79,105 @@ echo "verify-tampered-archive: exit=${tamper_rc} expect=nonzero"
 grep -q 'sidecar 与预期文件名或真实哈希不一致' "${work_dir}/verify-tamper.log"
 [[ ! -e "${dist_tamper}/checksums.txt" ]]
 
+# CPA 发布版本兼容：release-version 与上游不同时生成六平台兼容包与 sidecar
+release_version="0.19.0-patch.abc123"
+dist_cpa="${work_dir}/dist-cpa"
+make_dist "${dist_cpa}"
+bash "${script_dir}/verify-release-assets.sh" "${dist_cpa}" "${version}" \
+  --release-version "${release_version}" --write-checksums \
+  > "${work_dir}/verify-cpa.log" 2>&1
+echo "verify-cpa: exit=0"
+for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+  goos="${target%/*}"
+  goarch="${target#*/}"
+  original="${plugin_id}_${version}_${goos}_${goarch}.zip"
+  compat="${plugin_id}_${release_version}_${goos}_${goarch}.zip"
+  [[ -s "${dist_cpa}/${original}" ]]
+  [[ -s "${dist_cpa}/${compat}" ]]
+  [[ -s "${dist_cpa}/${compat}.sha256" ]]
+  cmp -s "${dist_cpa}/${original}" "${dist_cpa}/${compat}"
+done
+[[ "$(wc -l < "${dist_cpa}/checksums.txt")" -eq 13 ]]
+(
+  cd "${dist_cpa}"
+  sha256sum -c checksums.txt >/dev/null
+)
+
+# 参数顺序无关：--write-checksums 在 --release-version 之前同样通过
+dist_cpa_order="${work_dir}/dist-cpa-order"
+make_dist "${dist_cpa_order}"
+bash "${script_dir}/verify-release-assets.sh" "${dist_cpa_order}" "${version}" \
+  --write-checksums --release-version "${release_version}" \
+  > "${work_dir}/verify-cpa-order.log" 2>&1
+echo "verify-cpa-order: exit=0"
+[[ "$(wc -l < "${dist_cpa_order}/checksums.txt")" -eq 13 ]]
+[[ -s "${dist_cpa_order}/${plugin_id}_${release_version}_linux_amd64.zip" ]]
+(
+  cd "${dist_cpa_order}"
+  sha256sum -c checksums.txt >/dev/null
+)
+
+# release-version 与上游版本相同：不额外复制，checksums 仍为 7 行
+dist_same="${work_dir}/dist-same-version"
+make_dist "${dist_same}"
+bash "${script_dir}/verify-release-assets.sh" "${dist_same}" "${version}" \
+  --release-version "${version}" --write-checksums \
+  > "${work_dir}/verify-same-version.log" 2>&1
+echo "verify-same-version: exit=0"
+[[ "$(wc -l < "${dist_same}/checksums.txt")" -eq 7 ]]
+[[ "$(find "${dist_same}" -mindepth 1 -maxdepth 1 -type f ! -name 'checksums.txt' | wc -l)" -eq 14 ]]
+(
+  cd "${dist_same}"
+  sha256sum -c checksums.txt >/dev/null
+)
+
+# 反例：release-version 带 v 前缀必须拒绝且不生成兼容包与 checksums.txt
+dist_bad_release="${work_dir}/dist-bad-release-version"
+make_dist "${dist_bad_release}"
+bad_release_rc=0
+set +e
+bash "${script_dir}/verify-release-assets.sh" "${dist_bad_release}" "${version}" \
+  --release-version "v${version}" --write-checksums \
+  > "${work_dir}/verify-bad-release-version.log" 2>&1
+bad_release_rc=$?
+set -e
+echo "verify-bad-release-version: exit=${bad_release_rc} expect=nonzero"
+[[ ${bad_release_rc} -ne 0 ]]
+grep -q 'release 版本号非法' "${work_dir}/verify-bad-release-version.log"
+[[ ! -e "${dist_bad_release}/checksums.txt" ]]
+[[ "$(find "${dist_bad_release}" -mindepth 1 -maxdepth 1 -type f ! -name 'checksums.txt' | wc -l)" -eq 14 ]]
+
+# 反例：显式 --release-version 空串或以 -- 开头视为缺少取值，返回非 0
+dist_empty_release="${work_dir}/dist-empty-release-version"
+make_dist "${dist_empty_release}"
+empty_release_rc=0
+set +e
+bash "${script_dir}/verify-release-assets.sh" "${dist_empty_release}" "${version}" \
+  --release-version "" --write-checksums \
+  > "${work_dir}/verify-empty-release-version.log" 2>&1
+empty_release_rc=$?
+set -e
+echo "verify-empty-release-version: exit=${empty_release_rc} expect=nonzero"
+[[ ${empty_release_rc} -ne 0 ]]
+grep -q '用法:' "${work_dir}/verify-empty-release-version.log"
+[[ ! -e "${dist_empty_release}/checksums.txt" ]]
+[[ "$(find "${dist_empty_release}" -mindepth 1 -maxdepth 1 -type f ! -name 'checksums.txt' | wc -l)" -eq 14 ]]
+
+dist_missing_value="${work_dir}/dist-missing-release-version"
+make_dist "${dist_missing_value}"
+missing_value_rc=0
+set +e
+bash "${script_dir}/verify-release-assets.sh" "${dist_missing_value}" "${version}" \
+  --release-version --write-checksums \
+  > "${work_dir}/verify-missing-release-version.log" 2>&1
+missing_value_rc=$?
+set -e
+echo "verify-missing-release-version: exit=${missing_value_rc} expect=nonzero"
+[[ ${missing_value_rc} -ne 0 ]]
+grep -q '用法:' "${work_dir}/verify-missing-release-version.log"
+[[ ! -e "${dist_missing_value}/checksums.txt" ]]
+[[ "$(find "${dist_missing_value}" -mindepth 1 -maxdepth 1 -type f ! -name 'checksums.txt' | wc -l)" -eq 14 ]]
+
 # resolve-upstream.sh：mock gh 与干净的模拟补丁仓
 mock_bin="${work_dir}/bin"
 mkdir -p "${mock_bin}"

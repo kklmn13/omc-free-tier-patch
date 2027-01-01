@@ -181,6 +181,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     env:
       VERSION: ${{ needs.resolve-upstream.outputs.upstream_version }}
+      RELEASE_TAG: ${{ needs.resolve-upstream.outputs.release_tag }}
       AISTUDIO_SM_VERSION: ${{ needs.test.outputs.aistudio_sm_version }}
       AISTUDIO_WEBP_VERSION: ${{ needs.test.outputs.aistudio_webp_version }}
     strategy:
@@ -394,16 +395,41 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
         run: |
           set -euo pipefail
-          python3 ../.github/scripts/release_metadata.py --version "${VERSION}" --ldflags "-s -w -X main.pluginVersion=${VERSION}"
+          plugin_version="${RELEASE_TAG#v}"
+          if [[ -z "${plugin_version}" ]]; then
+            plugin_version="${VERSION}"
+          fi
+          python3 ../.github/scripts/release_metadata.py --version "${VERSION}"
           mkdir -p ../dist
           CGO_ENABLED=1 GOPROXY=off GOSUMDB=off go build -trimpath -buildmode=c-shared \
-            -ldflags "-s -w -X main.pluginVersion=${VERSION}" \
+            -ldflags "-s -w -X main.pluginVersion=${plugin_version}" \
             -o "../dist/${PLUGIN_ID}.${{ matrix.ext }}" .
           rm -f "../dist/${PLUGIN_ID}.h"
       - name: 校验 Linux 原生 ABI 与资源
         if: matrix.goos == 'linux'
         working-directory: .runtime/upstream
-        run: python3 .github/scripts/smoke-native.py --library "dist/${PLUGIN_ID}.${{ matrix.ext }}" --version "${VERSION}"
+        env:
+          TARGET_EXT: ${{ matrix.ext }}
+        run: |
+          set -euo pipefail
+          PLUGIN_VERSION="${RELEASE_TAG#v}" python3 - <<'PY'
+          import importlib.util
+          import os
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, ".github/scripts")
+          from release_metadata import read_metadata
+
+          upstream_version = os.environ["VERSION"]
+          plugin_version = os.environ.get("PLUGIN_VERSION") or upstream_version
+          lib = Path(f"dist/{os.environ['PLUGIN_ID']}.{os.environ['TARGET_EXT']}")
+          _, descriptor = read_metadata(version=upstream_version)
+          spec = importlib.util.spec_from_file_location("smoke_native", ".github/scripts/smoke-native.py")
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          mod.smoke(lib, plugin_version, descriptor)
+          PY
       - name: 校验 Mach-O ABI 与代码签名
         if: matrix.goos == 'darwin'
         working-directory: .runtime/upstream
